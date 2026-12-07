@@ -1,0 +1,180 @@
+# Mini Data Platform: PostgreSQL + MinIO + Airflow + Metabase on one bridge network.
+# Usage:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# Host ports (all overridable in .env when other stacks are running):
+# 5435 postgres (5432 local, 5433 flight stack, 5434 real-time stack),
+# 9000/9001 minio api/console, 8080 airflow, 3000 metabase.
+name: mini-data-platform
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: ${AIRFLOW_IMAGE_NAME:-mini-data-platform-airflow:3.4.0}
+  env_file: [.env]
+  environment:
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres/${POSTGRES_DB}
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: 'true'
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+    # Airflow 3: tasks talk to the API server, and every container must share the JWT secret.
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: 'http://airflow-apiserver:8080/execution/'
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_SECRET_KEY:-change-me}
+    # Login uses Airflow 3's simple auth manager; init writes the password file.
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: '${_AIRFLOW_WWW_USER_USERNAME:-admin}:admin'
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/config/passwords.json
+    AIRFLOW_CONN_POSTGRES_ANALYTICS: 'postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}'
+    # Inside compose the service name resolves; on the host include/config.py defaults to localhost.
+    MINIO_ENDPOINT: 'http://minio:9000'
+  volumes:
+    - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
+    - ${AIRFLOW_PROJ_DIR:-.}/include:/opt/airflow/include
+    - ${AIRFLOW_PROJ_DIR:-.}/data_generator:/opt/airflow/data_generator
+    - ${AIRFLOW_PROJ_DIR:-.}/scripts:/opt/airflow/scripts
+    - ${AIRFLOW_PROJ_DIR:-.}/tests:/opt/airflow/tests
+    - ${AIRFLOW_PROJ_DIR:-.}/logs:/opt/airflow/logs
+    - ${AIRFLOW_PROJ_DIR:-.}/config:/opt/airflow/config
+  user: "${AIRFLOW_UID:-50000}:0"
+  networks: [platform]
+  depends_on:
+    postgres:
+      condition: service_healthy
+    minio-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "${POSTGRES_HOST_PORT:-5435}:5432"   # 5435 on the host so it doesn't clash with local or other lab stacks
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [platform]
+    restart: unless-stopped
+
+  minio:
+    # MinIO's community images were removed from Docker Hub in Sep 2026 and
+    # quay.io/minio now refuses anonymous pulls (both verified locally), so
+    # this uses Chainguard's build of the MinIO server (same MinIO binary
+    # and data format). Pinned by digest: Chainguard only publishes
+    # `latest`, which moves daily. See study 04-minio-and-s3.
+    image: cgr.dev/chainguard/minio@sha256:b76ffa2ab2e8ce1e2616995370c6c512c8acca40643f3c4240be6b1a67ae504c
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data:/data
+    ports:
+      - "${MINIO_API_PORT:-9000}:9000"        # S3 API
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"    # web console
+    healthcheck:
+      # The chainguard image has bash but no curl/wget, so probe the HTTP
+      # health endpoint with a raw bash TCP request and check for 200.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /minio/health/live HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && IFS= read -r status <&3 && case \"$$status\" in *200*) exit 0;; *) exit 1;; esac"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [platform]
+    restart: unless-stopped
+
+  # One-shot: create the raw/ and processed/ buckets in the Airflow image
+  # (boto3), so no extra minio-client image has to be pulled.
+  minio-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command: ["-c", "python -m scripts.init_minio"]
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks: [platform]
+    restart: "no"
+
+  airflow-init:
+    <<: *airflow-common
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db migrate &&
+        echo '{"${_AIRFLOW_WWW_USER_USERNAME:-admin}": "${_AIRFLOW_WWW_USER_PASSWORD:-admin}"}' > /opt/airflow/config/passwords.json
+    restart: "no"
+
+  airflow-apiserver:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "${AIRFLOW_HOST_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  airflow-triggerer:
+    <<: *airflow-common
+    command: triggerer
+    restart: unless-stopped
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+
+  metabase:
+    image: metabase/metabase:v0.65.9
+    ports:
+      - "${METABASE_PORT:-3000}:3000"
+    volumes:
+      - metabase_data:/metabase-data
+    environment:
+      MB_DB_FILE: /metabase-data/metabase.db
+      MB_LOAD_SAMPLE_CONTENT: "false"   # no sample database cluttering a fresh instance
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [platform]
+    restart: unless-stopped
+
+# One explicit bridge network: containers reach each other by service name
+# (postgres, minio, airflow-apiserver) and are isolated from other stacks.
+networks:
+  platform:
+    driver: bridge
+
+volumes:
+  postgres_data:
+  minio_data:
+  metabase_data:
