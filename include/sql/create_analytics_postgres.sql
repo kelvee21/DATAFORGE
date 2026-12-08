@@ -1,0 +1,61 @@
+-- Analytics schema, kept in its own schema apart from Airflow's metadata tables.
+-- Grain: one fact row per valid source sale. order_id is the natural key from
+-- the CSV, so re-running a file can never double-load (ON CONFLICT DO NOTHING).
+CREATE SCHEMA IF NOT EXISTS analytics;
+
+CREATE TABLE IF NOT EXISTS analytics.fact_sales (
+    order_id    UUID PRIMARY KEY,
+    order_date  DATE NOT NULL,
+    customer_id VARCHAR(20) NOT NULL,
+    product     VARCHAR(100) NOT NULL,
+    category    VARCHAR(50) NOT NULL,
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price  NUMERIC(10, 2) NOT NULL CHECK (unit_price >= 0),
+    revenue     NUMERIC(12, 2) NOT NULL CHECK (revenue >= 0),
+    source_file VARCHAR(255) NOT NULL,
+    loaded_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_fact_sales_order_date ON analytics.fact_sales (order_date);
+CREATE INDEX IF NOT EXISTS idx_fact_sales_category ON analytics.fact_sales (category);
+
+-- One row per processed source file, for auditing and idempotency:
+-- the DAG skips any raw/ key already recorded here.
+CREATE TABLE IF NOT EXISTS analytics.etl_run_log (
+    run_log_key   BIGSERIAL PRIMARY KEY,
+    source_file   VARCHAR(255) NOT NULL UNIQUE,
+    input_rows    INTEGER NOT NULL,
+    loaded_rows   INTEGER NOT NULL,
+    rejected_rows INTEGER NOT NULL,
+    loaded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- KPI views. These are the exact queries behind the Metabase dashboard.
+CREATE OR REPLACE VIEW analytics.vw_daily_revenue AS
+SELECT order_date AS sale_date,
+       ROUND(SUM(revenue), 2) AS daily_revenue,
+       COUNT(*) AS orders
+FROM analytics.fact_sales
+GROUP BY order_date;
+
+CREATE OR REPLACE VIEW analytics.vw_revenue_by_category AS
+SELECT category,
+       ROUND(SUM(revenue), 2) AS revenue,
+       COUNT(*) AS orders
+FROM analytics.fact_sales
+GROUP BY category;
+
+CREATE OR REPLACE VIEW analytics.vw_top_products AS
+SELECT product,
+       category,
+       ROUND(SUM(revenue), 2) AS revenue,
+       SUM(quantity) AS units_sold,
+       ROW_NUMBER() OVER (ORDER BY SUM(revenue) DESC, product) AS product_rank
+FROM analytics.fact_sales
+GROUP BY product, category;
+
+CREATE OR REPLACE VIEW analytics.vw_avg_order_value AS
+SELECT ROUND(AVG(revenue), 2) AS avg_order_value,
+       COUNT(*) AS orders,
+       ROUND(SUM(revenue), 2) AS total_revenue
+FROM analytics.fact_sales;
