@@ -26,7 +26,7 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
       - run: ruff check dags include data_generator scripts tests
-      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py -q
+      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py -q
 
   build:
     runs-on: ubuntu-latest
