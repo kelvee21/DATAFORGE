@@ -121,7 +121,7 @@ fails the task only above 5%).
 ```bash
 pip install -r requirements-dev.txt
 ruff check dags include data_generator scripts tests
-python -m pytest tests/test_transform.py tests/test_data_generator.py -q
+python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py -q
 ```
 
 The DAG-structure tests need Airflow on Linux (they use `fcntl`), so run
