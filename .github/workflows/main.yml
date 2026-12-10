@@ -1,0 +1,85 @@
+# Mini Data Platform CI/CD.
+#
+# The lab asks for build+lint of "each service image". Only the Airflow
+# image is ours to build; postgres/minio/metabase are pulled from Docker
+# Hub, so the build job pulls every service (proving each image resolves)
+# and validates the whole compose file, then builds the Airflow image.
+#
+# CD: the lab names no host, so the GitHub-hosted runner is the test
+# environment. The deploy job brings the full stack up there, runs the
+# data flow end to end, then tears it down. Swapping in a real host later
+# means replacing that job's steps with an SSH deploy -- see
+# study/content/09-cicd-github-actions.md.
+name: main
+
+on: [push, pull_request]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check dags include data_generator scripts tests
+      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py -q
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose config -q
+      - run: docker compose pull
+      - run: docker compose build airflow-apiserver
+
+  deploy-and-validate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cp .env.example .env
+      - run: docker compose up -d --build
+      - name: Wait for Metabase API
+        run: |
+          for i in $(seq 1 60); do
+            if curl -fs http://localhost:3000/api/health >/dev/null 2>&1; then
+              echo "metabase healthy"; exit 0
+            fi
+            sleep 5
+          done
+          echo "metabase did not become healthy"; docker compose logs metabase; exit 1
+      - name: Generate sales data into MinIO
+        run: docker compose run --rm airflow-scheduler python -m data_generator.generate_sales --rows 500 --seed 42
+      - name: Trigger the DAG and wait for the data to land
+        # Poll PostgreSQL instead of parsing CLI state output: the rows
+        # landing (and the run-log entry beside them) is the real proof
+        # the DAG ran, whatever the scheduled 10-minute run did meanwhile.
+        run: |
+          docker compose exec -T airflow-scheduler airflow dags trigger mini_data_platform
+          for i in $(seq 1 36); do
+            loaded=$(docker compose exec -T postgres psql -U airflow -d airflow -tAc \
+              "SELECT COALESCE(SUM(loaded_rows),0) FROM analytics.etl_run_log" 2>/dev/null || echo 0)
+            echo "loaded_rows so far: $loaded"
+            [ "${loaded:-0}" -gt 0 ] && exit 0
+            sleep 10
+          done
+          echo "no rows loaded after 6 minutes"; docker compose logs airflow-scheduler; exit 1
+      - name: Assert data flowed MinIO -> Airflow -> PostgreSQL
+        run: |
+          loaded=$(docker compose exec -T postgres psql -U airflow -d airflow -tAc \
+            "SELECT COALESCE(SUM(loaded_rows),0) FROM analytics.etl_run_log")
+          facts=$(docker compose exec -T postgres psql -U airflow -d airflow -tAc \
+            "SELECT COUNT(*) FROM analytics.fact_sales")
+          echo "loaded_rows=$loaded fact_rows=$facts"
+          test "$loaded" -gt 0 && test "$loaded" = "$facts"
+      - name: Assert Metabase API check
+        run: curl -fs http://localhost:3000/api/health
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
