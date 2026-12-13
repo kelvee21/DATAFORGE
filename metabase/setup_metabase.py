@@ -1,6 +1,6 @@
 """Provision Metabase from code: first admin, Postgres connection, cards, dashboard.
 
-    python -m scripts.setup_metabase
+    python -m metabase.setup_metabase
 
 Idempotent: safe to re-run. Creates the admin only when no user exists
 yet (POST /api/setup with the setup token from /api/session/properties),
@@ -11,13 +11,14 @@ Defaults assume it runs against the compose stack from the host
 (METABASE_URL=http://localhost:3000) while Metabase itself connects to
 Postgres as host `postgres` on the compose network. Override with env
 vars -- see .env.example (METABASE_ADMIN_*, METABASE_DB_HOST/PORT).
-The card SQL is the same text as metabase/queries.sql.
+Card definitions are parsed from metabase/queries.sql (single source).
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -33,52 +34,40 @@ ADMIN_PASSWORD = os.getenv("METABASE_ADMIN_PASSWORD", "MiniPlatform2026!")
 DB_NAME = "Mini Data Platform Postgres"
 DASHBOARD_NAME = "Mini Data Platform"
 
-CARDS = [
-    {
-        "name": "Total revenue",
-        "display": "scalar",
-        "query": (
-            "SELECT ROUND(SUM(revenue), 2) AS total_revenue, "
-            "COUNT(*) AS orders, ROUND(AVG(revenue), 2) AS avg_order_value "
-            "FROM analytics.fact_sales"
-        ),
-        "row": 0, "col": 0, "size_x": 12, "size_y": 3,
-    },
-    {
-        "name": "Average order value",
-        "display": "scalar",
-        "query": "SELECT avg_order_value, orders, total_revenue FROM analytics.vw_avg_order_value",
-        "row": 0, "col": 12, "size_x": 12, "size_y": 3,
-    },
-    {
-        "name": "Revenue trend",
-        "display": "line",
-        "query": (
-            "SELECT order_date AS sale_date, SUM(revenue) AS daily_revenue, "
-            "COUNT(*) AS orders FROM analytics.fact_sales "
-            "GROUP BY order_date ORDER BY order_date"
-        ),
-        "row": 3, "col": 0, "size_x": 24, "size_y": 6,
-    },
-    {
-        "name": "Revenue by category",
-        "display": "bar",
-        "query": (
-            "SELECT category, SUM(revenue) AS revenue, COUNT(*) AS orders "
-            "FROM analytics.fact_sales GROUP BY category ORDER BY revenue DESC"
-        ),
-        "row": 9, "col": 0, "size_x": 12, "size_y": 6,
-    },
-    {
-        "name": "Top products",
-        "display": "table",
-        "query": (
-            "SELECT product, category, revenue, units_sold, product_rank "
-            "FROM analytics.vw_top_products WHERE product_rank <= 10 ORDER BY product_rank"
-        ),
-        "row": 9, "col": 12, "size_x": 12, "size_y": 6,
-    },
-]
+QUERIES_PATH = Path(__file__).resolve().parent / "queries.sql"
+
+_CARD_HEADER = re.compile(
+    r"-- Card: (?P<name>.+?) \| display: (?P<display>\w+) \| row: (?P<row>\d+) "
+    r"\| col: (?P<col>\d+) \| size_x: (?P<size_x>\d+) \| size_y: (?P<size_y>\d+)"
+)
+
+
+def load_cards(path: Path = QUERIES_PATH) -> list[dict]:
+    """Parse card definitions from queries.sql -- the single source for
+    card SQL, display type and dashboard layout (see that file)."""
+    text = path.read_text(encoding="utf-8")
+    cards = []
+    for match in _CARD_HEADER.finditer(text):
+        start = match.end()
+        following = _CARD_HEADER.search(text, start)
+        query = text[start:following.start() if following else len(text)].strip()
+        cards.append(
+            {
+                "name": match.group("name"),
+                "display": match.group("display"),
+                "query": query.removesuffix(";").strip(),
+                "row": int(match.group("row")),
+                "col": int(match.group("col")),
+                "size_x": int(match.group("size_x")),
+                "size_y": int(match.group("size_y")),
+            }
+        )
+    if not cards:
+        raise ValueError(f"no card headers found in {path}")
+    return cards
+
+
+CARDS = load_cards()
 
 
 def call(method: str, path: str, data: dict | None = None, session: str | None = None):
@@ -217,7 +206,7 @@ def ensure_dashboard(session: str, card_ids: list[tuple[dict, int]]) -> int:
         status, dashboard = call(
             "POST",
             "/api/dashboard",
-            {"name": DASHBOARD_NAME, "description": "Created by scripts/setup_metabase.py"},
+            {"name": DASHBOARD_NAME, "description": "Created by metabase/setup_metabase.py"},
             session,
         )
         dashboard_id = int(require(status, dashboard, "create dashboard")["id"])
@@ -243,12 +232,24 @@ def ensure_dashboard(session: str, card_ids: list[tuple[dict, int]]) -> int:
     return dashboard_id
 
 
+def verify_card_query(session: str, card_id: int) -> None:
+    """Run the first card's SQL through Metabase itself. Guards against a
+    dashboard that exists on paper but queries a broken connection."""
+    status, result = call("POST", f"/api/card/{card_id}/query", {}, session)
+    require(status, result if isinstance(result, dict) else {}, "run card query")
+    if result.get("status") != "completed":
+        raise SystemExit(f"card {card_id} query did not complete: {str(result)[:300]}")
+    rows = result.get("data", {}).get("rows", [])
+    print(f"verified card {card_id} query (status=completed, rows={len(rows)})")
+
+
 def main() -> None:
     wait_healthy()
     session = login()
     database_id = ensure_database(session)
     card_ids = [(spec, ensure_card(session, database_id, spec)) for spec in CARDS]
     dashboard_id = ensure_dashboard(session, card_ids)
+    verify_card_query(session, card_ids[0][1])
     print(f"done: {BASE}/dashboard/{dashboard_id}")
 
 
