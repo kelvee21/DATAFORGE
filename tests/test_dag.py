@@ -8,7 +8,7 @@ pytest.importorskip("airflow")
 # Airflow's DAG parsing needs fcntl, which only exists on Linux/macOS (run this in Docker).
 pytest.importorskip("fcntl")
 
-from airflow.models import DagBag
+from airflow.models import DagBag  # only import once we know Airflow can run
 
 
 @pytest.fixture(scope="module")
