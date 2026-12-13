@@ -23,7 +23,6 @@ from pathlib import Path
 # Airflow only puts dags/ on the path; the project root is needed for `include`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import boto3
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.sdk import chain, dag, task
 from sqlalchemy import text
@@ -32,16 +31,14 @@ from include.config import (
     ANALYTICS_SCHEMA,
     ANALYTICS_SQL,
     MAX_REJECTED_RATIO,
-    MINIO_ACCESS_KEY,
     MINIO_BUCKET_PROCESSED,
     MINIO_BUCKET_RAW,
-    MINIO_ENDPOINT,
-    MINIO_SECRET_KEY,
     PG_CONN_ID,
     TASK_RETRIES,
     TASK_RETRY_DELAY_MINUTES,
 )
-from include.transform import clean_sales, read_sales_csv
+from include.minio_client import get_minio_client
+from include.transform import clean_sales, exceeds_reject_ratio, read_sales_csv
 
 log = logging.getLogger(__name__)
 
@@ -63,15 +60,6 @@ VALUES (:source_file, :input_rows, :loaded_rows, :rejected_rows)
 
 def read_sql_statements(path: Path) -> list[str]:
     return [part.strip() for part in path.read_text(encoding="utf-8").split(";") if part.strip()]
-
-
-def minio_client():
-    return boto3.client(
-        "s3",
-        endpoint_url=MINIO_ENDPOINT,
-        aws_access_key_id=MINIO_ACCESS_KEY,
-        aws_secret_access_key=MINIO_SECRET_KEY,
-    )
 
 
 def list_raw_keys(client) -> list[str]:
@@ -96,13 +84,14 @@ DEFAULT_ARGS = {
     dag_id="mini_data_platform",
     description="Detect sales CSVs in MinIO, clean them, and load the analytics schema",
     start_date=datetime(2026, 1, 1),
-    schedule="*/10 * * * *",
+    schedule="*/10 * * * *",  # every 10 minutes
     catchup=False,
     max_active_runs=1,
     tags=["mini-data-platform", "etl", "minio", "postgres"],
     default_args=DEFAULT_ARGS,
 )
 def mini_data_platform():
+    # 1. Schema first, so detect can read etl_run_log.
     @task
     def ensure_analytics_schema() -> None:
         """Create the analytics schema/tables/views if they do not exist yet."""
@@ -111,6 +100,7 @@ def mini_data_platform():
             for statement in read_sql_statements(ANALYTICS_SQL):
                 conn.exec_driver_sql(statement)
 
+    # 2. New files only: in raw/ but not yet in etl_run_log.
     @task
     def detect_new_files() -> list[str]:
         """Raw CSV keys that etl_run_log has not recorded yet."""
@@ -118,10 +108,11 @@ def mini_data_platform():
         already = {
             row[0] for row in hook.get_records(f"SELECT source_file FROM {ANALYTICS_SCHEMA}.etl_run_log")
         }
-        keys = [key for key in list_raw_keys(minio_client()) if key not in already]
+        keys = [key for key in list_raw_keys(get_minio_client()) if key not in already]
         log.info("Detected %s new file(s) in s3://%s", len(keys), MINIO_BUCKET_RAW)
         return keys
 
+    # 3. Clean and load each file. Returns only the keys that loaded.
     @task
     def clean_and_load(keys: list[str]) -> list[str]:
         """Per file: download, clean, load in one transaction (+ run-log row).
@@ -133,14 +124,15 @@ def mini_data_platform():
         """
         if not keys:
             return []
-        client = minio_client()
+        client = get_minio_client()
         engine = PostgresHook(postgres_conn_id=PG_CONN_ID).get_sqlalchemy_engine()
         loaded_keys: list[str] = []
 
         for key in keys:
             body = client.get_object(Bucket=MINIO_BUCKET_RAW, Key=key)["Body"].read()
             result = clean_sales(read_sales_csv(body))
-            if result.input_rows and result.rejected_rows / result.input_rows > MAX_REJECTED_RATIO:
+            # Reject gate: too much junk in one file fails the load.
+            if exceeds_reject_ratio(result, MAX_REJECTED_RATIO):
                 raise ValueError(
                     f"{key}: {result.rejected_rows} of {result.input_rows} rows rejected, "
                     f"above the {MAX_REJECTED_RATIO:.0%} limit"
@@ -151,6 +143,7 @@ def mini_data_platform():
                 record["order_date"] = record["order_date"].isoformat()
                 record["source_file"] = key
 
+            # One transaction per file: facts + run-log row together.
             with engine.begin() as conn:
                 if records:
                     conn.execute(text(INSERT_FACT_SQL), records)
@@ -167,22 +160,27 @@ def mini_data_platform():
                         "rejected_rows": result.rejected_rows,
                     },
                 )
+            reasons = (
+                result.rejects["reason"].value_counts().to_dict() if not result.rejects.empty else {}
+            )
             log.info(
-                "%s: input=%s loaded=%s rejected=%s",
+                "%s: input=%s loaded=%s rejected=%s reasons=%s",
                 key,
                 result.input_rows,
                 loaded,
                 result.rejected_rows,
+                reasons,
             )
             loaded_keys.append(key)
         return loaded_keys
 
+    # 4. Archive loaded files in processed/. Failed loads never reach here.
     @task
     def archive_files(keys: list[str]) -> None:
         """Move loaded files raw/ -> processed/. Runs only on committed loads."""
         if not keys:
             return
-        client = minio_client()
+        client = get_minio_client()
         for key in keys:
             client.copy_object(
                 Bucket=MINIO_BUCKET_PROCESSED,
@@ -192,9 +190,16 @@ def mini_data_platform():
             client.delete_object(Bucket=MINIO_BUCKET_RAW, Key=key)
             log.info("Archived s3://%s/%s -> s3://%s/", MINIO_BUCKET_RAW, key, MINIO_BUCKET_PROCESSED)
 
+    # Build the tasks. Arguments pass values through XCom:
+    # detected keys -> clean_and_load -> loaded keys -> archive_files.
+    ensure = ensure_analytics_schema()
     detected = detect_new_files()
-    chain(ensure_analytics_schema(), detected)
-    archive_files(clean_and_load(detected))
+    loaded = clean_and_load(detected)
+    archived = archive_files(loaded)
+
+    # Run order, top to bottom. chain() also sets the first link
+    # (ensure -> detect), which passes no value.
+    chain(ensure, detected, loaded, archived)
 
 
 mini_data_platform()
