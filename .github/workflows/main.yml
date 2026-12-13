@@ -144,7 +144,7 @@ jobs:
           done
           echo "metabase did not become healthy"; docker compose logs metabase; exit 1
       - name: Generate sales data into MinIO
-        run: docker compose run --rm airflow-scheduler python -m data_generator.generate_sales --rows 500 --seed 42
+        run: docker compose run --rm airflow-scheduler python -m data_generator.generate_sales --rows 500 --seed 43
       - name: Trigger the DAG and wait for the data to land
         # Poll PostgreSQL instead of parsing CLI state output: the rows
         # landing (and the run-log entry beside them) is the real proof
@@ -179,6 +179,31 @@ jobs:
       - name: Unpause the DAG
         if: always()
         run: docker compose exec -T airflow-scheduler airflow dags unpause mini_data_platform || true
+      - name: Scheduler detects a newly uploaded object
+        # The integration test above runs the DAG in-process (DagBag.test);
+        # this step proves the real scheduler path instead: upload a fresh
+        # object (seed 45, disjoint from the steps above), trigger it, and
+        # watch it land and archive with no test harness involved.
+        run: |
+          docker compose run --rm airflow-scheduler python -m data_generator.generate_sales --rows 200 --seed 45
+          docker compose exec -T airflow-scheduler airflow dags trigger mini_data_platform
+          for i in $(seq 1 36); do
+            n=$(docker compose exec -T postgres psql -U airflow -d airflow -tAc \
+              "SELECT COUNT(*) FROM analytics.etl_run_log WHERE source_file LIKE 'sales_seed45_%'" 2>/dev/null || echo 0)
+            echo "seed45 run-log rows so far: $n"
+            [ "${n:-0}" -ge 1 ] && break
+            sleep 10
+          done
+          test "${n:-0}" -ge 1
+          docker compose exec -T airflow-scheduler python -c "
+          from include.config import MINIO_BUCKET_PROCESSED, MINIO_BUCKET_RAW
+          from include.minio_client import get_minio_client
+          c = get_minio_client()
+          processed = [o['Key'] for o in c.list_objects_v2(Bucket=MINIO_BUCKET_PROCESSED).get('Contents', [])]
+          raw = [o['Key'] for o in c.list_objects_v2(Bucket=MINIO_BUCKET_RAW).get('Contents', [])]
+          assert any(k.startswith('sales_seed45_') for k in processed), 'seed45 file not archived'
+          assert not any(k.startswith('sales_seed45_') for k in raw), 'seed45 file left in raw/'
+          print('seed45 object detected, loaded and archived via scheduler')"
       - name: Provision Metabase and verify a card query end to end
         run: docker compose exec -T -e METABASE_URL=http://metabase:3000 airflow-scheduler python -m metabase.setup_metabase
       - name: Assert Metabase API check
