@@ -1,7 +1,7 @@
-# Private planning docs — never commit. study/index.html embeds the plan
-# in full, so it is ignored together with it; regenerate with study/build.py.
+# Private docs — never commit. plan/ and study/ stay local only
+# (study/index.html embeds the plan); regenerate it with study/build.py.
 /plan/
-/study/index.html
+/study/
 
 # Airflow
 logs/*

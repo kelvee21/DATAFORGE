@@ -2,7 +2,7 @@
 .git
 .env
 plan
-/study/index.html
+/study
 logs
 config/passwords.json
 __pycache__

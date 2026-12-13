@@ -8,8 +8,8 @@ from the loaded data. One `docker-compose.yml` runs the whole platform.
 > **Reviewer's shortcut:** the [roadmap](#the-roadmap) below maps each lab
 > part to the files that implement it and how to verify it. The *why*
 > behind every choice (and what the alternatives would have cost) is in
-> [`study/content/00-decision-log.md`](study/content/00-decision-log.md);
-> concept notes for defending the lab are in [`study/content/`](study/content/).
+> the local-only `study/content/00-decision-log.md`; concept notes for
+> defending the lab are in local-only `study/content/` (not tracked).
 
 ## The story in one picture
 
@@ -39,8 +39,8 @@ named volumes (`postgres_data`, `minio_data`, `metabase_data`).
 
 One image note worth knowing before you `pull`: MinIO's community images
 were removed from Docker Hub in Sep 2026 and `quay.io/minio` now refuses
-anonymous pulls (verified locally — see
-[`study/content/04-minio-and-s3.md`](study/content/04-minio-and-s3.md)).
+anonymous pulls (verified locally — see the local-only
+`study/content/04-minio-and-s3.md`).
 The compose file therefore uses Chainguard's build of the actual MinIO
 server, pinned by digest.
 
@@ -77,12 +77,12 @@ Cards: **Total revenue**, **Average order value**, **Revenue trend**
 ### CI/CD — `.github/workflows/main.yml`
 
 Lint and test jobs in parallel → pull/validate/build every service image
-→ deploy (gated by `needs:` on lint+test+build; also on `v*` tags and
-manual dispatch) the full stack on the runner, generate data, trigger
-the DAG, assert PostgreSQL counts, run the integration test in the
-scheduler container, provision Metabase and verify a card query, tear
-down. The runner is the test environment — the lab names no host (see
-[`study/content/09-cicd-github-actions.md`](study/content/09-cicd-github-actions.md)).
+→ deploy (gated by `needs:` on lint+test+build; also on `v*` tags) the
+full stack on the runner, generate data, trigger the DAG, assert
+PostgreSQL counts, run the integration test in the scheduler container,
+provision Metabase and verify a card query, tear down. The runner is
+the test environment — the lab names no host (see the local-only
+`study/content/09-cicd-github-actions.md`).
 
 ## Run it
 
@@ -147,10 +147,12 @@ docker compose exec airflow-scheduler airflow dags unpause mini_data_platform
 chapters into one self-contained `study/index.html` you can open in a
 browser or VS Code.
 
-`study/content/` holds the defense material: the decision log (every
-choice, its alternatives, and what choosing differently would have changed
-in this lab), per-technology chapters, a technology-differences reference,
-and a code-review Q&A. Start with `00-decision-log.md`.
+Local-only `study/content/` holds the defense material: the decision
+log (every choice, its alternatives, and what choosing differently
+would have changed in this lab), per-technology chapters, a
+technology-differences reference, and a code-review Q&A. Start with
+`00-decision-log.md`. (The `study/` folder is gitignored — it stays
+on the local machine, like `plan/`.)
 
 ## Layout
 
@@ -158,11 +160,11 @@ and a code-review Q&A. Start with `00-decision-log.md`.
 dags/                Airflow DAG (detect → clean/load → archive)
 include/             config.py, transform.py (pure pandas), sql/ DDL + KPI views
 data_generator/      seeded sales generator -> MinIO raw/
-scripts/             init_minio.py, setup_metabase.py
-metabase/            queries.sql (dashboard card SQL)
+scripts/             init_minio.py (bucket bootstrap)
+metabase/            setup_metabase.py + queries.sql (dashboard provisioning)
 config/              Airflow passwords.json mount point (generated)
 tests/               unit + DAG-structure + gated integration tests
-study/content/       study chapters incl. the decision log
+study/content/       study chapters incl. the decision log (local only)
 .github/workflows/   main.yml: lint/test, build, deploy+validate
 docker-compose.yml   postgres + minio + airflow + metabase
 ```
