@@ -15,7 +15,10 @@ from airflow.models import DagBag  # only import once we know Airflow can run
 def dag():
     bag = DagBag(dag_folder=str(PROJECT_ROOT / "dags"))
     assert bag.import_errors == {}
-    return bag.get_dag("mini_data_platform")
+    # bag.dags, not bag.get_dag(): in Airflow 3 get_dag() queries the
+    # metadata DB (DagModel), which a fresh CI runner has not migrated.
+    # These are pure structure tests -- the parsed DAG is enough.
+    return bag.dags["mini_data_platform"]
 
 
 def test_dag_has_expected_tasks(dag):
