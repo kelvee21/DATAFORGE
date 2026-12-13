@@ -34,12 +34,7 @@ from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from include.config import (
-    MINIO_ACCESS_KEY,
-    MINIO_BUCKET_RAW,
-    MINIO_ENDPOINT,
-    MINIO_SECRET_KEY,
-)
+from include.config import MINIO_BUCKET_RAW
 
 COLUMNS = [
     "order_id",
@@ -128,16 +123,12 @@ def object_key(seed: int, now: datetime | None = None) -> str:
 
 
 def upload_csv(text: str, key: str) -> str:
-    """PUT the CSV to MinIO raw/. boto3 is imported here so the pure
-    generation functions (and their tests) need no boto3 installed."""
-    import boto3
+    """PUT the CSV to MinIO raw/. The shared client factory is imported
+    here (it imports boto3) so the pure generation functions and their
+    tests need no boto3 installed."""
+    from include.minio_client import get_minio_client
 
-    client = boto3.client(
-        "s3",
-        endpoint_url=MINIO_ENDPOINT,
-        aws_access_key_id=MINIO_ACCESS_KEY,
-        aws_secret_access_key=MINIO_SECRET_KEY,
-    )
+    client = get_minio_client()
     client.put_object(
         Bucket=MINIO_BUCKET_RAW,
         Key=key,

@@ -7,16 +7,10 @@ is pulled); safe to re-run -- existing buckets are left alone.
 
 from __future__ import annotations
 
-import boto3
 from botocore.exceptions import ClientError
 
-from include.config import (
-    MINIO_ACCESS_KEY,
-    MINIO_BUCKET_PROCESSED,
-    MINIO_BUCKET_RAW,
-    MINIO_ENDPOINT,
-    MINIO_SECRET_KEY,
-)
+from include.config import MINIO_BUCKET_PROCESSED, MINIO_BUCKET_RAW
+from include.minio_client import get_minio_client
 
 
 def ensure_bucket(client, name: str) -> None:
@@ -29,12 +23,7 @@ def ensure_bucket(client, name: str) -> None:
 
 
 def main() -> None:
-    client = boto3.client(
-        "s3",
-        endpoint_url=MINIO_ENDPOINT,
-        aws_access_key_id=MINIO_ACCESS_KEY,
-        aws_secret_access_key=MINIO_SECRET_KEY,
-    )
+    client = get_minio_client()
     ensure_bucket(client, MINIO_BUCKET_RAW)
     ensure_bucket(client, MINIO_BUCKET_PROCESSED)
 
