@@ -64,11 +64,11 @@ server, pinned by digest.
 | `include/transform.py` | The cleaning rules as pure pandas, one function per rule |
 | `include/sql/create_analytics_postgres.sql` | `fact_sales`, `etl_run_log`, four KPI views |
 
-### Part 3 — Dashboard (`metabase/`, `scripts/setup_metabase.py`)
+### Part 3 — Dashboard (`metabase/`, `metabase/setup_metabase.py`)
 
 | Open | What it shows |
 | --- | --- |
-| `scripts/setup_metabase.py` | Provisions admin + Postgres connection + 5 cards + dashboard via the Metabase API (idempotent) |
+| `metabase/setup_metabase.py` | Provisions admin + Postgres connection + 5 cards + dashboard via the Metabase API (idempotent) |
 | `metabase/queries.sql` | The SQL behind every card (also embedded in the setup script) |
 
 Cards: **Total revenue**, **Average order value**, **Revenue trend**
@@ -76,9 +76,11 @@ Cards: **Total revenue**, **Average order value**, **Revenue trend**
 
 ### CI/CD — `.github/workflows/main.yml`
 
-Lint + unit tests → pull/validate/build every service image → (on `main`)
-deploy the full stack on the runner, generate data, trigger the DAG,
-assert PostgreSQL counts, check the Metabase API health endpoint, tear
+Lint and test jobs in parallel → pull/validate/build every service image
+→ deploy (gated by `needs:` on lint+test+build; also on `v*` tags and
+manual dispatch) the full stack on the runner, generate data, trigger
+the DAG, assert PostgreSQL counts, run the integration test in the
+scheduler container, provision Metabase and verify a card query, tear
 down. The runner is the test environment — the lab names no host (see
 [`study/content/09-cicd-github-actions.md`](study/content/09-cicd-github-actions.md)).
 
@@ -109,7 +111,7 @@ docker compose exec postgres psql -U airflow -d airflow \
   -c "SELECT source_file, input_rows, loaded_rows, rejected_rows FROM analytics.etl_run_log;"
 
 # 4. Provision Metabase (admin, database connection, cards, dashboard)
-python -m scripts.setup_metabase   # host python; or via the UI steps in study/08
+python -m metabase.setup_metabase   # host python; or via the UI steps in study/08
 ```
 
 For seed 42 with `--rows 500 --bad-rate 0.02` the generator marks 9 of 500
@@ -121,11 +123,14 @@ fails the task only above 5%).
 ```bash
 pip install -r requirements-dev.txt
 ruff check dags include data_generator scripts tests
-python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py -q
+python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py tests/test_init_minio.py -q
 ```
 
-The DAG-structure tests need Airflow on Linux (they use `fcntl`), so run
-them in the container: `docker compose exec airflow-scheduler python -m pytest tests/test_dag.py -q`
+(`test_init_minio.py` skips itself when boto3 is not installed; the
+pinned dev requirements include it.) The DAG-structure tests need
+Airflow on Linux (they use `fcntl`), so run them in the container —
+CI's test job runs them on its Ubuntu runner:
+`docker compose exec airflow-scheduler python -m pytest tests/test_dag.py -q`
 (pytest is a dev dependency — `pip install pytest==8.4.2` in the container
 first). The end-to-end test is gated the same way as in the Flight lab:
 
