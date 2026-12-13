@@ -89,7 +89,14 @@ jobs:
           fi
           echo "Commit: ${GITHUB_SHA}"
       - run: cp .env.example .env
-      - run: docker compose up -d --build
+      # Containers must run as the host uid to write the bind-mounted
+      # logs/ and config/ on Linux (the official Airflow compose docs
+      # do the same); .env.example's 50000 only works on Windows,
+      # where bind mounts ignore uid ownership.
+      - run: sed -i "s/^AIRFLOW_UID=.*/AIRFLOW_UID=$(id -u)/" .env
+      - name: Bring the stack up
+        run: |
+          docker compose up -d --build || { echo "airflow-init logs:"; docker compose logs airflow-init; exit 1; }
       - name: Wait for Metabase API
         run: |
           for i in $(seq 1 60); do
@@ -125,12 +132,13 @@ jobs:
           test "$loaded" -gt 0 && test "$loaded" = "$facts"
       - name: Run the pipeline integration test in the scheduler container
         # Pause first so the 10-minute schedule cannot race DagBag.test();
-        # pytest is a dev dependency, so it is installed in the container.
+        # pytest is a dev dependency, so it is installed in the container
+        # (--target: the install and run uids need not share a user site).
         run: |
           docker compose exec -T airflow-scheduler airflow dags pause mini_data_platform
           sleep 5
-          docker compose exec -T --user airflow airflow-scheduler python -m pip install -q pytest==8.4.2
-          docker compose exec -T airflow-scheduler bash -c "cd /opt/airflow && RUN_INTEGRATION=1 python -m pytest tests/test_pipeline_integration.py -q"
+          docker compose exec -T airflow-scheduler python -m pip install -q --target /tmp/pytest-deps pytest==8.4.2
+          docker compose exec -T airflow-scheduler bash -c "cd /opt/airflow && RUN_INTEGRATION=1 PYTHONPATH=/tmp/pytest-deps python -m pytest tests/test_pipeline_integration.py -q"
       - name: Unpause the DAG
         if: always()
         run: docker compose exec -T airflow-scheduler airflow dags unpause mini_data_platform || true
