@@ -1,7 +1,7 @@
-# Private planning docs — never commit. index.html embeds the plan in
-# full, so it is ignored together with it; regenerate with build_index.py.
+# Private planning docs — never commit. study/index.html embeds the plan
+# in full, so it is ignored together with it; regenerate with study/build.py.
 IMPLEMENTATION_PLAN.md
-/index.html
+/study/index.html
 
 # Airflow
 logs/*

@@ -2,7 +2,7 @@
 .git
 .env
 IMPLEMENTATION_PLAN.md
-/index.html
+/study/index.html
 logs
 config/passwords.json
 __pycache__

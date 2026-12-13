@@ -138,9 +138,9 @@ docker compose exec airflow-scheduler airflow dags unpause mini_data_platform
 
 ## Docs & study notes
 
-`python build_index.py` renders the lab spec, this README and the study
-chapters into one self-contained `index.html` you can open in a browser
-or VS Code.
+`python study/build.py` renders the lab spec, this README and the study
+chapters into one self-contained `study/index.html` you can open in a
+browser or VS Code.
 
 `study/content/` holds the defense material: the decision log (every
 choice, its alternatives, and what choosing differently would have changed
