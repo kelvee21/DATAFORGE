@@ -60,7 +60,7 @@ server, pinned by digest.
 | Open | What it shows |
 | --- | --- |
 | `data_generator/generate_sales.py` | Seeded synthetic sales (deterministic), ~2% intentionally bad rows, uploads to MinIO |
-| `dags/mini_data_platform.py` | Detect → clean/load → archive; idempotent per file |
+| `dags/mini_data_platform.py` | Detect → clean/load → archive; idempotent per file; detection is scheduled polling, not an `S3Sensor` (the schedule is the sensor — see local-only `study/content/03-airflow-concepts.md`) |
 | `include/transform.py` | The cleaning rules as pure pandas, one function per rule |
 | `include/sql/create_analytics_postgres.sql` | `fact_sales`, `etl_run_log`, four KPI views |
 
@@ -76,11 +76,12 @@ Cards: **Total revenue**, **Average order value**, **Revenue trend**
 
 ### CI/CD — `.github/workflows/main.yml`
 
-Lint and test jobs in parallel → pull/validate/build every service image
-→ deploy (gated by `needs:` on lint+test+build; also on `v*` tags) the
-full stack on the runner, generate data, trigger the DAG, assert
-PostgreSQL counts, run the integration test in the scheduler container,
-provision Metabase and verify a card query, tear down. The runner is
+Lint, test and secrets jobs in parallel → pull/validate/build every
+service image → deploy (gated by `needs:` on lint+test+build+secrets;
+also on `v*` tags) the full stack on the runner, generate data,
+trigger the DAG, assert PostgreSQL counts, run the data-plane
+integration suite and a scheduler-detect check in the scheduler
+container, provision Metabase and verify a card query, tear down. The runner is
 the test environment — the lab names no host (see the local-only
 `study/content/09-cicd-github-actions.md`).
 
