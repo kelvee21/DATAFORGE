@@ -103,6 +103,27 @@ jobs:
           fi
           echo "Commit: ${GITHUB_SHA}"
       - run: cp .env.example .env
+      # Real credentials come from GitHub Secrets (encrypted, masked in
+      # logs), never from the repo; .env.example holds local-dev placeholders.
+      - name: Inject deploy secrets from GitHub Secrets
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          MINIO_ROOT_PASSWORD: ${{ secrets.MINIO_ROOT_PASSWORD }}
+          AIRFLOW_SECRET_KEY: ${{ secrets.AIRFLOW_SECRET_KEY }}
+          _AIRFLOW_WWW_USER_PASSWORD: ${{ secrets._AIRFLOW_WWW_USER_PASSWORD }}
+          METABASE_ADMIN_PASSWORD: ${{ secrets.METABASE_ADMIN_PASSWORD }}
+        run: |
+          missing=""
+          for k in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD AIRFLOW_SECRET_KEY _AIRFLOW_WWW_USER_PASSWORD METABASE_ADMIN_PASSWORD; do
+            if [ -z "${!k}" ]; then echo "missing required secret: $k"; missing=1; fi
+          done
+          [ -n "$missing" ] && exit 1
+          for k in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD AIRFLOW_SECRET_KEY _AIRFLOW_WWW_USER_PASSWORD METABASE_ADMIN_PASSWORD; do
+            grep -v "^${k}=" .env > .env.tmp || true
+            mv .env.tmp .env
+            echo "${k}=${!k}" >> .env
+          done
+          echo "deploy secrets injected (values masked)"
       # Containers must run as the host uid to write the bind-mounted
       # logs/ and config/ on Linux (the official Airflow compose docs
       # do the same); .env.example's 50000 only works on Windows,
@@ -162,4 +183,6 @@ jobs:
         run: curl -fs http://localhost:3000/api/health
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: |
+          rm -f .env
+          docker compose down -v
