@@ -34,16 +34,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import sqlparse
 from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.providers.smtp.notifications.smtp import SmtpNotifier
 from airflow.sdk import chain, dag, task
 from sqlalchemy import text
 
 from include.config import (
+    ALERT_EMAILS,
+    ALERT_FROM_EMAIL,
     ANALYTICS_SCHEMA,
     ANALYTICS_SQL,
     MAX_REJECTED_RATIO,
     MINIO_BUCKET_PROCESSED,
     MINIO_BUCKET_RAW,
     PG_CONN_ID,
+    SMTP_CONN_ID,
     TASK_RETRIES,
     TASK_RETRY_DELAY_MINUTES,
 )
@@ -150,6 +154,31 @@ DEFAULT_ARGS = {
     "retry_exponential_backoff": True,
     "max_retry_delay": timedelta(minutes=10),
 }
+
+
+def failure_alert() -> SmtpNotifier | None:
+    """Email sent when a task fails for good (Airflow only calls it after the last retry)."""
+    if not ALERT_EMAILS:
+        return None
+    return SmtpNotifier(
+        smtp_conn_id=SMTP_CONN_ID,
+        from_email=ALERT_FROM_EMAIL or None,
+        to=ALERT_EMAILS,
+        subject="[Airflow] {{ dag.dag_id }}.{{ ti.task_id }} failed",
+        html_content=(
+            "<p>Task <b>{{ ti.task_id }}</b> in DAG <b>{{ dag.dag_id }}</b> failed "
+            "after {{ ti.try_number }} attempt(s).</p>"
+            "<ul>"
+            "<li>Run: {{ run_id }}</li>"
+            "<li>Error: {{ exception }}</li>"
+            "<li>Logs: <a href=\"{{ ti.log_url }}\">{{ ti.log_url }}</a></li>"
+            "</ul>"
+        ),
+    )
+
+
+if (alert := failure_alert()) is not None:
+    DEFAULT_ARGS["on_failure_callback"] = alert
 
 
 @dag(
