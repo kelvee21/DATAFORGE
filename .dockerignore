@@ -1,7 +1,7 @@
 # Keep the build context small and secrets out of the image build.
 .git
 .env
-IMPLEMENTATION_PLAN.md
+plan
 /study/index.html
 logs
 config/passwords.json
