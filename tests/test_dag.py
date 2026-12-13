@@ -46,3 +46,14 @@ def test_dag_is_scheduled_not_manual_only(dag):
     # Airflow 3 renamed schedule_interval to timetable; the cron expression
     # is what proves the DAG runs every 10 minutes without a manual trigger.
     assert getattr(dag.timetable, "expression", None) == "*/10 * * * *"
+
+
+def test_ddl_splits_into_whole_statements(tmp_path):
+    from dags.mini_data_platform import read_sql_statements
+
+    statements = read_sql_statements(PROJECT_ROOT / "include" / "sql" / "create_analytics_postgres.sql")
+    assert statements[0] == "CREATE SCHEMA IF NOT EXISTS analytics"
+    assert sum(s.startswith("CREATE OR REPLACE VIEW") for s in statements) == 5
+    sql = tmp_path / "x.sql"
+    sql.write_text("-- a comment; with a semicolon\nSELECT ';' AS x;\nSELECT 2;\n")
+    assert read_sql_statements(sql) == ["SELECT ';' AS x", "SELECT 2"]

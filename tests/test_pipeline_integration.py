@@ -14,9 +14,10 @@ warehouse back. The happy-path test asserts exact seeded counts
 per test, because loaded_rows for a source_file is 0 when its order_ids
 already landed under another key), idempotency across a second run,
 archive into processed/, and KPI views reconciling with fact_sales.
-Later tests cover multiple files in one run, reject-gate failure
-propagating through the whole DAG, and a re-uploaded key being skipped
-by detect (etl_run_log subtraction). They expect a fresh warehouse for
+Later tests cover multiple files in one run, a bad file failing the DAG
+without blocking the good files around it (and the committed leftovers
+being archived by the next green run), and a re-uploaded key being
+skipped by detect (etl_run_log subtraction) and handled by ETag. They expect a fresh warehouse for
 their seeds (CI provides one); rerunning locally against a dirty
 warehouse breaks the exact-count assertions first.
 """
@@ -208,17 +209,21 @@ def test_multiple_new_files_load_in_one_run():
         assert key not in _bucket_keys(MINIO_BUCKET_RAW)
 
 
-def test_bad_file_fails_dag_and_loaded_file_stays_unarchived():
-    """Reject gate through the whole DAG: detect returns keys sorted, so
-    the good file (aaa) loads and commits, the bad file (zzz) then fails
-    clean_and_load, and archive_files never runs for either."""
+def test_bad_file_does_not_block_others_and_leftovers_archive_later():
+    """Reject gate through the whole DAG. detect returns keys sorted, so
+    the bad file (mmm) sits between two good ones (aaa, zzz). Every file is
+    attempted: both good files commit, the bad one fails, and the task
+    fails at the end, so archive_files does not run in that DAG run. Once
+    the bad file is removed, the next run archives the two committed
+    leftovers (archive reads etl_run_log, not just that run's list)."""
     from data_generator.generate_sales import generate_rows, rows_to_csv, upload_csv
     from include.config import MINIO_BUCKET_PROCESSED, MINIO_BUCKET_RAW
 
-    good_key = "sales_aaa_good_seed21.csv"
-    bad_key = "sales_zzz_bad_seed22.csv"
-    upload_csv(rows_to_csv(generate_rows(rows=100, seed=21, bad_rate=0.0)), good_key)
+    good_keys = ["sales_aaa_good_seed21.csv", "sales_zzz_good_seed23.csv"]
+    bad_key = "sales_mmm_bad_seed22.csv"
+    upload_csv(rows_to_csv(generate_rows(rows=100, seed=21, bad_rate=0.0)), good_keys[0])
     upload_csv(rows_to_csv(generate_rows(rows=500, seed=22, bad_rate=0.20)), bad_key)
+    upload_csv(rows_to_csv(generate_rows(rows=100, seed=23, bad_rate=0.0)), good_keys[1])
     try:
         dag = _dag()
         # Retry timing is asserted structurally in test_dag.py; here the
@@ -228,27 +233,38 @@ def test_bad_file_fails_dag_and_loaded_file_stays_unarchived():
         assert dag.test().state == "failed"
 
         hook = _hook()
-        good_facts = hook.get_first(
-            "SELECT COUNT(*) FROM analytics.fact_sales WHERE source_file = %s", (good_key,)
-        )[0]
-        assert good_facts == 100
-        assert _run_log_row(good_key) == (100, 100, 0)
+        for key in good_keys:  # loaded on both sides of the bad file
+            facts = hook.get_first(
+                "SELECT COUNT(*) FROM analytics.fact_sales WHERE source_file = %s", (key,)
+            )[0]
+            assert facts == 100
+            assert _run_log_row(key) == (100, 100, 0)
         assert _run_log_row(bad_key) is None
         raw = _bucket_keys(MINIO_BUCKET_RAW)
-        processed = _bucket_keys(MINIO_BUCKET_PROCESSED)
-        assert good_key in raw and bad_key in raw  # nothing archived
-        assert good_key not in processed and bad_key not in processed
-    finally:
-        _delete(MINIO_BUCKET_RAW, good_key)
+        assert all(key in raw for key in [*good_keys, bad_key])  # nothing archived yet
+
+        # Operator removes the bad file; the next run is green and sweeps
+        # the two committed files into processed/.
         _delete(MINIO_BUCKET_RAW, bad_key)
-        _delete(MINIO_BUCKET_PROCESSED, good_key)
+        assert _dag().test().state == "success"
+        raw = _bucket_keys(MINIO_BUCKET_RAW)
+        processed = _bucket_keys(MINIO_BUCKET_PROCESSED)
+        for key in good_keys:
+            assert key not in raw and key in processed
+            assert _run_log_row(key) == (100, 100, 0)  # not reloaded
+    finally:
+        for key in [*good_keys, bad_key]:
+            _delete(MINIO_BUCKET_RAW, key)
+            _delete(MINIO_BUCKET_PROCESSED, key)
 
 
 def test_reuploaded_key_is_skipped_by_detect():
     """Layer-1 idempotency: once a key is in etl_run_log, detect filters
     it out even if the object reappears in raw/ (the PK layer is covered
-    by the happy-path second run). The re-uploaded object is NOT
-    archived -- archive only sees keys clean_and_load returned."""
+    by the happy-path second run). archive_files compares ETags: an
+    identical re-upload is archived again (same bytes, nothing lost); a
+    re-upload with different content stays in raw/ so the archived
+    original is never overwritten by data that was never loaded."""
     from data_generator.generate_sales import generate_rows, object_key, rows_to_csv, upload_csv
     from include.config import MINIO_BUCKET_PROCESSED, MINIO_BUCKET_RAW
 
@@ -260,19 +276,29 @@ def test_reuploaded_key_is_skipped_by_detect():
         assert key in _bucket_keys(MINIO_BUCKET_PROCESSED)
 
         hook = _hook()
-        facts_before = hook.get_first(
-            "SELECT COUNT(*) FROM analytics.fact_sales WHERE source_file = %s", (key,)
-        )[0]
-        assert facts_before > 0
 
-        upload_csv(text, key)
-        assert _dag().test().state == "success"
-        assert (
-            hook.get_first(
+        def facts_for_key() -> int:
+            return hook.get_first(
                 "SELECT COUNT(*) FROM analytics.fact_sales WHERE source_file = %s", (key,)
             )[0]
-            == facts_before
-        )
+
+        facts_before = facts_for_key()
+        assert facts_before > 0
+        log_before = _run_log_row(key)
+
+        # Identical bytes under the same key: skipped by detect, archived.
+        upload_csv(text, key)
+        assert _dag().test().state == "success"
+        assert facts_for_key() == facts_before
+        assert _run_log_row(key) == log_before
+        assert key not in _bucket_keys(MINIO_BUCKET_RAW)
+
+        # Different bytes under the same key: skipped by detect, left in raw/.
+        upload_csv(rows_to_csv(generate_rows(rows=150, seed=34, bad_rate=0.0)), key)
+        assert _dag().test().state == "success"
+        assert facts_for_key() == facts_before
+        assert _run_log_row(key) == log_before
         assert key in _bucket_keys(MINIO_BUCKET_RAW)
     finally:
         _delete(MINIO_BUCKET_RAW, key)
+        _delete(MINIO_BUCKET_PROCESSED, key)

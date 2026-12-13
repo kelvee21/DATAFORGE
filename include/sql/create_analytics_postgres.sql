@@ -18,25 +18,44 @@ CREATE TABLE IF NOT EXISTS analytics.fact_sales (
 
 CREATE INDEX IF NOT EXISTS idx_fact_sales_order_date ON analytics.fact_sales (order_date);
 CREATE INDEX IF NOT EXISTS idx_fact_sales_category ON analytics.fact_sales (category);
+-- The DAG counts each file's loaded rows by source_file; without this the
+-- count scans the whole table, so every load gets slower as data grows.
+CREATE INDEX IF NOT EXISTS idx_fact_sales_source_file ON analytics.fact_sales (source_file);
 
 -- One row per processed source file, for auditing and idempotency:
--- the DAG skips any raw/ key already recorded here.
+-- the DAG skips any raw/ key already recorded here. source_etag is the
+-- MinIO ETag (content hash) of the object that was loaded, so archiving
+-- can tell the loaded object apart from a later re-upload under the same key.
 CREATE TABLE IF NOT EXISTS analytics.etl_run_log (
     run_log_key   BIGSERIAL PRIMARY KEY,
     source_file   VARCHAR(255) NOT NULL UNIQUE,
+    source_etag   VARCHAR(64),
     input_rows    INTEGER NOT NULL,
     loaded_rows   INTEGER NOT NULL,
     rejected_rows INTEGER NOT NULL,
     loaded_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- KPI views. These are the exact queries behind the Metabase dashboard.
+-- Upgrades a run log created before source_etag existed (no-op otherwise).
+ALTER TABLE analytics.etl_run_log ADD COLUMN IF NOT EXISTS source_etag VARCHAR(64);
+
+-- KPI views. Every Metabase card (metabase/queries.sql) reads one of these,
+-- so each KPI has exactly one definition, reviewed here in git.
 CREATE OR REPLACE VIEW analytics.vw_daily_revenue AS
 SELECT order_date AS sale_date,
        ROUND(SUM(revenue), 2) AS daily_revenue,
        COUNT(*) AS orders
 FROM analytics.fact_sales
 GROUP BY order_date;
+
+-- Month grain for the dashboard trend: ~500 sales over a year is about one
+-- order a day, so a daily line is mostly noise.
+CREATE OR REPLACE VIEW analytics.vw_monthly_revenue AS
+SELECT DATE_TRUNC('month', order_date)::date AS sale_month,
+       ROUND(SUM(revenue), 2) AS monthly_revenue,
+       COUNT(*) AS orders
+FROM analytics.fact_sales
+GROUP BY DATE_TRUNC('month', order_date);
 
 CREATE OR REPLACE VIEW analytics.vw_revenue_by_category AS
 SELECT category,

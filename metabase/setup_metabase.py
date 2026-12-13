@@ -1,21 +1,27 @@
 """Provision Metabase from code: first admin, Postgres connection, cards, dashboard.
 
-    python -m metabase.setup_metabase
+    python -m metabase.setup_metabase                 # provision + verify every card runs
+    python -m metabase.setup_metabase --require-data  # also fail unless revenue > 0 (CI)
 
 Idempotent: safe to re-run. Creates the admin only when no user exists
 yet (POST /api/setup with the setup token from /api/session/properties),
-logs in afterwards, adds the database if missing, and creates any
-missing cards/dashboard (dashcards are matched by card id and reused).
+logs in afterwards, adds the database if missing, creates missing cards,
+updates cards whose SQL or display no longer matches queries.sql, places
+them on the dashboard (dashcards matched by card id and reused), and
+archives cards this script had placed on the dashboard that are no longer
+defined. Finally every card's query is run through Metabase itself.
 
 Defaults assume it runs against the compose stack from the host
 (METABASE_URL=http://localhost:3000) while Metabase itself connects to
-Postgres as host `postgres` on the compose network. Override with env
-vars -- see .env.example (METABASE_ADMIN_*, METABASE_DB_HOST/PORT).
+Postgres as host `postgres` on the compose network, as the read-only
+METABASE_DB_USER role that config/postgres/ creates. Override with env
+vars -- see .env.example (METABASE_ADMIN_*, METABASE_DB_*).
 Card definitions are parsed from metabase/queries.sql (single source).
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -101,11 +107,41 @@ def items(payload: object) -> list[dict]:
     return []
 
 
+def card_sql(card: dict) -> str | None:
+    """The native SQL of a saved card, in either query shape Metabase
+    returns: legacy {"native": {"query": ...}} or MBQL 5
+    {"stages": [{"native": ...}]}. None when it is not a native query."""
+    query = card.get("dataset_query") or {}
+    native = query.get("native")
+    if isinstance(native, dict) and isinstance(native.get("query"), str):
+        return native["query"]
+    stages = query.get("stages")
+    if isinstance(stages, list) and stages and isinstance(stages[0].get("native"), str):
+        return stages[0]["native"]
+    return None
+
+
+def card_needs_update(card: dict, spec: dict) -> bool:
+    """True when a saved card no longer matches its queries.sql block."""
+    sql = card_sql(card)
+    return (
+        card.get("display") != spec["display"]
+        or sql is None
+        or sql.strip() != spec["query"]
+    )
+
+
+def first_value(result: dict) -> object:
+    """The first cell of a card query result (what a scalar card shows)."""
+    rows = result.get("data", {}).get("rows") or []
+    return rows[0][0] if rows and rows[0] else None
+
+
 def require(status: int, payload: object, what: str) -> dict:
+    """Stop on an HTTP error; otherwise the payload as a dict ({} if not one)."""
     if status >= 300:
         raise SystemExit(f"{what} failed ({status}): {payload}")
-    assert isinstance(payload, dict)
-    return payload
+    return payload if isinstance(payload, dict) else {}
 
 
 def wait_healthy() -> None:
@@ -134,11 +170,11 @@ def login() -> str:
                 "prefs": {"site_name": "Mini Data Platform"},
             },
         )
+        session_id = require(status, session, "setup first admin")["id"]
         print("created first admin")
-        return require(status, session, "setup first admin")["id"]
+        return session_id
     status, session = call("POST", "/api/session", {"username": ADMIN_EMAIL, "password": ADMIN_PASSWORD})
     return require(status, session, "login")["id"]
-
 
 
 def ensure_database(session: str) -> int:
@@ -157,8 +193,10 @@ def ensure_database(session: str) -> int:
                 "host": os.getenv("METABASE_DB_HOST", "postgres"),
                 "port": int(os.getenv("METABASE_DB_PORT", "5432")),
                 "dbname": os.getenv("POSTGRES_DB", "airflow"),
-                "user": os.getenv("POSTGRES_USER", "airflow"),
-                "password": os.getenv("POSTGRES_PASSWORD", "change-me"),
+                # Read-only role limited to the analytics schema
+                # (config/postgres/init-metabase.sh).
+                "user": os.getenv("METABASE_DB_USER", "metabase_ro"),
+                "password": os.getenv("METABASE_DB_PASSWORD", "metabase-ro-change-me"),
                 "ssl-mode": "disable",
             },
         },
@@ -169,38 +207,47 @@ def ensure_database(session: str) -> int:
     return int(created["id"])
 
 
-def ensure_card(session: str, database_id: int, spec: dict) -> int:
-    _, cards = call("GET", "/api/card", session=session)
-    card_list = items(cards)
-    for card in card_list:
-        if card.get("name") == spec["name"]:
-            return int(card["id"])
-    status, card = call(
-        "POST",
-        "/api/card",
-        {
-            "name": spec["name"],
-            "type": "question",
-            "display": spec["display"],
-            "visualization_settings": {},
-            "dataset_query": {
-                "database": database_id,
-                "type": "native",
-                "native": {"query": spec["query"]},
-            },
+def card_payload(database_id: int, spec: dict) -> dict:
+    return {
+        "name": spec["name"],
+        "type": "question",
+        "display": spec["display"],
+        "visualization_settings": {},
+        "dataset_query": {
+            "database": database_id,
+            "type": "native",
+            "native": {"query": spec["query"]},
         },
-        session,
-    )
-    created = require(status, card, f"create card {spec['name']}")
-    print(f"card created: {spec['name']} (id={created['id']})")
-    return int(created["id"])
+    }
+
+
+def ensure_cards(session: str, database_id: int) -> list[tuple[dict, int]]:
+    """Create missing cards and update drifted ones. One card listing."""
+    _, cards = call("GET", "/api/card", session=session)
+    by_name = {card.get("name"): card for card in items(cards)}
+    placed: list[tuple[dict, int]] = []
+    for spec in CARDS:
+        existing = by_name.get(spec["name"])
+        if existing is None:
+            status, card = call("POST", "/api/card", card_payload(database_id, spec), session)
+            card_id = int(require(status, card, f"create card {spec['name']}")["id"])
+            print(f"card created: {spec['name']} (id={card_id})")
+        else:
+            card_id = int(existing["id"])
+            if card_needs_update(existing, spec):
+                status, card = call(
+                    "PUT", f"/api/card/{card_id}", card_payload(database_id, spec), session
+                )
+                require(status, card, f"update card {spec['name']}")
+                print(f"card updated to match queries.sql: {spec['name']} (id={card_id})")
+        placed.append((spec, card_id))
+    return placed
 
 
 def ensure_dashboard(session: str, card_ids: list[tuple[dict, int]]) -> int:
     _, dashboards = call("GET", "/api/dashboard", session=session)
-    dashboard_list = items(dashboards)
     dashboard_id = next(
-        (int(d["id"]) for d in dashboard_list if d.get("name") == DASHBOARD_NAME), None
+        (int(d["id"]) for d in items(dashboards) if d.get("name") == DASHBOARD_NAME), None
     )
     if dashboard_id is None:
         status, dashboard = call(
@@ -226,30 +273,56 @@ def ensure_dashboard(session: str, card_ids: list[tuple[dict, int]]) -> int:
                 "size_y": spec["size_y"],
             }
         )
+    # The PUT is a full replace: dashcards not sent are removed.
     status, _ = call("PUT", f"/api/dashboard/{dashboard_id}", {"dashcards": dashcards}, session)
     require(status, {}, "place dashcards")
     print(f"dashboard cards placed ({len(dashcards)} cards)")
+
+    # Cards that were on this dashboard but are no longer in queries.sql
+    # (e.g. renamed) would linger as orphan saved questions: archive them.
+    current = {card_id for _, card_id in card_ids}
+    for stale_id in sorted(cid for cid in existing if cid is not None and cid not in current):
+        status, payload = call("PUT", f"/api/card/{stale_id}", {"archived": True}, session)
+        require(status, payload, f"archive card {stale_id}")
+        print(f"archived card no longer in queries.sql (id={stale_id})")
     return dashboard_id
 
 
-def verify_card_query(session: str, card_id: int) -> None:
-    """Run the first card's SQL through Metabase itself. Guards against a
-    dashboard that exists on paper but queries a broken connection."""
-    status, result = call("POST", f"/api/card/{card_id}/query", {}, session)
-    require(status, result if isinstance(result, dict) else {}, "run card query")
-    if result.get("status") != "completed":
-        raise SystemExit(f"card {card_id} query did not complete: {str(result)[:300]}")
-    rows = result.get("data", {}).get("rows", [])
-    print(f"verified card {card_id} query (status=completed, rows={len(rows)})")
+def verify_cards(session: str, card_ids: list[tuple[dict, int]], require_data: bool) -> None:
+    """Run every card's SQL through Metabase itself: guards against a
+    dashboard that exists on paper but queries a broken connection or a
+    missing view. With require_data, the first card (total revenue) must
+    also be a positive number, proving data reached the dashboard."""
+    for position, (spec, card_id) in enumerate(card_ids):
+        status, result = call("POST", f"/api/card/{card_id}/query", {}, session)
+        result = require(status, result, "run card query")
+        if result.get("status") != "completed":
+            raise SystemExit(f"card {spec['name']!r} query did not complete: {str(result)[:300]}")
+        rows = result.get("data", {}).get("rows", [])
+        print(f"verified card {spec['name']!r} (id={card_id}, rows={len(rows)})")
+        if position == 0:
+            value = first_value(result)
+            # One machine-readable line; CI compares it with PostgreSQL.
+            print(f"metabase_first_card_value={value}")
+            if require_data and not (isinstance(value, int | float) and value > 0):
+                raise SystemExit(f"{spec['name']!r} returned {value!r}; expected a positive number")
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="provision the Metabase dashboard")
+    parser.add_argument(
+        "--require-data",
+        action="store_true",
+        help="fail unless the first card (total revenue) returns a positive number",
+    )
+    args = parser.parse_args(argv)
+
     wait_healthy()
     session = login()
     database_id = ensure_database(session)
-    card_ids = [(spec, ensure_card(session, database_id, spec)) for spec in CARDS]
+    card_ids = ensure_cards(session, database_id)
     dashboard_id = ensure_dashboard(session, card_ids)
-    verify_card_query(session, card_ids[0][1])
+    verify_cards(session, card_ids, args.require_data)
     print(f"done: {BASE}/dashboard/{dashboard_id}")
 
 

@@ -1,16 +1,25 @@
 """Mini data platform: MinIO raw/ -> clean -> PostgreSQL analytics -> archive.
 
 Runs every 10 minutes (and on manual trigger). Each run:
-  1. ensure_analytics_schema  create the analytics tables if missing
+  1. ensure_analytics_schema  create the analytics tables/views if missing
   2. detect_new_files         list raw/ keys not recorded in etl_run_log
   3. clean_and_load           per file: read from MinIO, clean with pandas,
                               load in one transaction, write the run-log row
-  4. archive_files            copy raw/ -> processed/, delete from raw/
-                              (only for files whose load committed)
+  4. archive_files            copy raw/ -> processed/, delete from raw/,
+                              for every raw/ object whose load committed
 
-A file is only ever archived after its load commits, and the load itself is
-idempotent (order_id primary key + ON CONFLICT DO NOTHING, plus the
-etl_run_log unique source_file), so a retry after a partial failure is safe.
+Failure handling, file by file:
+  * A bad file (reject gate, missing columns, database error) never blocks
+    the others: every file is attempted, good ones commit, and the task
+    fails at the end naming each bad file, which stays in raw/ for
+    inspection.
+  * A retry skips files an earlier attempt already committed (they are in
+    etl_run_log), so only the failed files are tried again.
+  * Archiving reads committed state, not just this run's list, so a file
+    whose load committed in a run that then failed is archived by the next
+    successful run instead of sitting in raw/ forever.
+  * The load itself is idempotent (order_id primary key + ON CONFLICT DO
+    NOTHING, plus the etl_run_log unique source_file).
 """
 
 from __future__ import annotations
@@ -23,6 +32,7 @@ from pathlib import Path
 # Airflow only puts dags/ on the path; the project root is needed for `include`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import sqlparse
 from airflow.providers.postgres.hooks.postgres import PostgresHook
 from airflow.sdk import chain, dag, task
 from sqlalchemy import text
@@ -53,21 +63,83 @@ ON CONFLICT (order_id) DO NOTHING
 
 INSERT_LOG_SQL = f"""
 INSERT INTO {ANALYTICS_SCHEMA}.etl_run_log
-    (source_file, input_rows, loaded_rows, rejected_rows)
-VALUES (:source_file, :input_rows, :loaded_rows, :rejected_rows)
+    (source_file, source_etag, input_rows, loaded_rows, rejected_rows)
+VALUES (:source_file, :source_etag, :input_rows, :loaded_rows, :rejected_rows)
 """
 
 
 def read_sql_statements(path: Path) -> list[str]:
-    return [part.strip() for part in path.read_text(encoding="utf-8").split(";") if part.strip()]
+    """The DDL file's statements. sqlparse lexes SQL, so a ';' inside a
+    comment or string literal does not split a statement."""
+    sql = sqlparse.format(path.read_text(encoding="utf-8"), strip_comments=True)
+    return [s.strip() for s in sqlparse.split(sql, strip_semicolon=True) if s.strip()]
 
 
-def list_raw_keys(client) -> list[str]:
-    keys: list[str] = []
+def list_raw_objects(client) -> dict[str, str]:
+    """Every CSV in raw/ as {key: ETag}, the ETag without its quotes."""
+    objects: dict[str, str] = {}
     paginator = client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=MINIO_BUCKET_RAW):
-        keys.extend(obj["Key"] for obj in page.get("Contents", []) if obj["Key"].endswith(".csv"))
-    return sorted(keys)
+        for obj in page.get("Contents", []):
+            if obj["Key"].endswith(".csv"):
+                objects[obj["Key"]] = obj["ETag"].strip('"')
+    return objects
+
+
+def committed_files(hook: PostgresHook) -> dict[str, str | None]:
+    """{source_file: source_etag} for every file whose load committed."""
+    rows = hook.get_records(f"SELECT source_file, source_etag FROM {ANALYTICS_SCHEMA}.etl_run_log")
+    return {row[0]: row[1] for row in rows}
+
+
+def load_file(client, engine, key: str) -> None:
+    """Download, clean and load one file in a single transaction.
+
+    Raises (and commits nothing) when the file fails the reject gate, lacks
+    a required column, or the database refuses the insert.
+    """
+    obj = client.get_object(Bucket=MINIO_BUCKET_RAW, Key=key)
+    etag = obj["ETag"].strip('"')
+    result = clean_sales(read_sales_csv(obj["Body"].read()))
+    # Reject gate: too much junk in one file fails that file's load.
+    if exceeds_reject_ratio(result, MAX_REJECTED_RATIO):
+        raise ValueError(
+            f"{result.rejected_rows} of {result.input_rows} rows rejected, "
+            f"above the {MAX_REJECTED_RATIO:.0%} limit"
+        )
+
+    records = result.valid.to_dict("records")
+    for record in records:
+        record["order_date"] = record["order_date"].isoformat()
+        record["source_file"] = key
+
+    # One transaction per file: facts + run-log row together.
+    with engine.begin() as conn:
+        if records:
+            conn.execute(text(INSERT_FACT_SQL), records)
+        loaded = conn.execute(
+            text(f"SELECT COUNT(*) FROM {ANALYTICS_SCHEMA}.fact_sales WHERE source_file = :key"),
+            {"key": key},
+        ).scalar_one()
+        conn.execute(
+            text(INSERT_LOG_SQL),
+            {
+                "source_file": key,
+                "source_etag": etag,
+                "input_rows": result.input_rows,
+                "loaded_rows": int(loaded),
+                "rejected_rows": result.rejected_rows,
+            },
+        )
+    reasons = result.rejects["reason"].value_counts().to_dict() if not result.rejects.empty else {}
+    log.info(
+        "%s: input=%s loaded=%s rejected=%s reasons=%s",
+        key,
+        result.input_rows,
+        loaded,
+        result.rejected_rows,
+        reasons,
+    )
 
 
 DEFAULT_ARGS = {
@@ -103,103 +175,93 @@ def mini_data_platform():
     # 2. New files only: in raw/ but not yet in etl_run_log.
     @task
     def detect_new_files() -> list[str]:
-        """Raw CSV keys that etl_run_log has not recorded yet."""
-        hook = PostgresHook(postgres_conn_id=PG_CONN_ID)
-        already = {
-            row[0] for row in hook.get_records(f"SELECT source_file FROM {ANALYTICS_SCHEMA}.etl_run_log")
-        }
-        keys = [key for key in list_raw_keys(get_minio_client()) if key not in already]
+        """Raw CSV keys that etl_run_log has not recorded yet, sorted."""
+        already = committed_files(PostgresHook(postgres_conn_id=PG_CONN_ID))
+        keys = sorted(key for key in list_raw_objects(get_minio_client()) if key not in already)
         log.info("Detected %s new file(s) in s3://%s", len(keys), MINIO_BUCKET_RAW)
         return keys
 
-    # 3. Clean and load each file. Returns only the keys that loaded.
+    # 3. Clean and load each file.
     @task
-    def clean_and_load(keys: list[str]) -> list[str]:
+    def clean_and_load(keys: list[str]) -> None:
         """Per file: download, clean, load in one transaction (+ run-log row).
 
-        Returns the keys that loaded, so archive_files only archives files
-        whose load committed. If a file fails the reject gate the task
-        raises; files already loaded in this run are in etl_run_log, so the
-        retry skips them and only the failed file is retried.
+        Every file is attempted even if an earlier one fails, so one bad
+        file cannot hold back the good ones. If any file failed, the task
+        raises at the end with one line per failed file. Files committed
+        by an earlier attempt of this task are skipped, so a retry only
+        repeats the files that failed.
         """
         if not keys:
-            return []
-        client = get_minio_client()
-        engine = PostgresHook(postgres_conn_id=PG_CONN_ID).get_sqlalchemy_engine()
-        loaded_keys: list[str] = []
-
-        for key in keys:
-            body = client.get_object(Bucket=MINIO_BUCKET_RAW, Key=key)["Body"].read()
-            result = clean_sales(read_sales_csv(body))
-            # Reject gate: too much junk in one file fails the load.
-            if exceeds_reject_ratio(result, MAX_REJECTED_RATIO):
-                raise ValueError(
-                    f"{key}: {result.rejected_rows} of {result.input_rows} rows rejected, "
-                    f"above the {MAX_REJECTED_RATIO:.0%} limit"
-                )
-
-            records = result.valid.to_dict("records")
-            for record in records:
-                record["order_date"] = record["order_date"].isoformat()
-                record["source_file"] = key
-
-            # One transaction per file: facts + run-log row together.
-            with engine.begin() as conn:
-                if records:
-                    conn.execute(text(INSERT_FACT_SQL), records)
-                loaded = conn.execute(
-                    text(f"SELECT COUNT(*) FROM {ANALYTICS_SCHEMA}.fact_sales WHERE source_file = :key"),
-                    {"key": key},
-                ).scalar_one()
-                conn.execute(
-                    text(INSERT_LOG_SQL),
-                    {
-                        "source_file": key,
-                        "input_rows": result.input_rows,
-                        "loaded_rows": int(loaded),
-                        "rejected_rows": result.rejected_rows,
-                    },
-                )
-            reasons = (
-                result.rejects["reason"].value_counts().to_dict() if not result.rejects.empty else {}
-            )
-            log.info(
-                "%s: input=%s loaded=%s rejected=%s reasons=%s",
-                key,
-                result.input_rows,
-                loaded,
-                result.rejected_rows,
-                reasons,
-            )
-            loaded_keys.append(key)
-        return loaded_keys
-
-    # 4. Archive loaded files in processed/. Failed loads never reach here.
-    @task
-    def archive_files(keys: list[str]) -> None:
-        """Move loaded files raw/ -> processed/. Runs only on committed loads."""
-        if not keys:
             return
+        hook = PostgresHook(postgres_conn_id=PG_CONN_ID)
+        already = committed_files(hook)
         client = get_minio_client()
+        engine = hook.get_sqlalchemy_engine()
+        loaded = 0
+        failures: dict[str, str] = {}
+
         for key in keys:
+            if key in already:
+                log.info("%s: already loaded by an earlier attempt, skipped", key)
+                continue
+            try:
+                load_file(client, engine, key)
+            except Exception as error:  # isolate the file; reported below
+                log.exception("%s: load failed, left in s3://%s", key, MINIO_BUCKET_RAW)
+                failures[key] = str(error)
+                continue
+            loaded += 1
+
+        if failures:
+            details = "; ".join(f"{key}: {reason}" for key, reason in failures.items())
+            raise ValueError(
+                f"{len(failures)} of {len(keys)} file(s) failed to load "
+                f"({loaded} loaded): {details}"
+            )
+        log.info("Loaded %s file(s)", loaded)
+
+    # 4. Archive every raw/ object whose load committed. Never touches a
+    #    file that has not loaded (new since detect, or failed).
+    @task
+    def archive_files() -> None:
+        """Move committed files raw/ -> processed/.
+
+        Driven by etl_run_log, not by this run's file list, so files that
+        committed in an earlier, failed run are archived now too. An object
+        whose ETag differs from the one loaded is a re-upload with new
+        content under an old key: it is left in raw/ with a warning, and
+        the archived original in processed/ is not overwritten.
+        """
+        client = get_minio_client()
+        committed = committed_files(PostgresHook(postgres_conn_id=PG_CONN_ID))
+        archived = 0
+        for key, etag in sorted(list_raw_objects(client).items()):
+            if key not in committed:
+                continue
+            loaded_etag = committed[key]
+            if loaded_etag is not None and loaded_etag != etag:
+                log.warning(
+                    "%s was re-uploaded with different content after it was loaded; "
+                    "left in s3://%s (use a new key to load it)",
+                    key,
+                    MINIO_BUCKET_RAW,
+                )
+                continue
             client.copy_object(
                 Bucket=MINIO_BUCKET_PROCESSED,
                 Key=key,
                 CopySource={"Bucket": MINIO_BUCKET_RAW, "Key": key},
             )
             client.delete_object(Bucket=MINIO_BUCKET_RAW, Key=key)
+            archived += 1
             log.info("Archived s3://%s/%s -> s3://%s/", MINIO_BUCKET_RAW, key, MINIO_BUCKET_PROCESSED)
+        log.info("Archived %s file(s)", archived)
 
-    # Build the tasks. Arguments pass values through XCom:
-    # detected keys -> clean_and_load -> loaded keys -> archive_files.
-    ensure = ensure_analytics_schema()
+    # Run order, top to bottom. Only detect -> clean_and_load passes a
+    # value (the new keys, via XCom); every other task reads its state.
     detected = detect_new_files()
-    loaded = clean_and_load(detected)
-    archived = archive_files(loaded)
-
-    # Run order, top to bottom. chain() also sets the first link
-    # (ensure -> detect), which passes no value.
-    chain(ensure, detected, loaded, archived)
+    chain(ensure_analytics_schema(), detected, clean_and_load(detected), archive_files())
 
 
 mini_data_platform()

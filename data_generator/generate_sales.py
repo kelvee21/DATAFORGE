@@ -28,9 +28,9 @@ import csv
 import io
 import random
 import sys
+import uuid
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from uuid import UUID
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -72,7 +72,7 @@ def make_row(rng: random.Random, uuid_rng: random.Random, customer_ids: list[str
     product, category, base_price = CATALOG[rng.randrange(len(CATALOG))]
     sale_date = WINDOW_START + timedelta(days=rng.randrange(WINDOW_DAYS))
     return {
-        "order_id": str(UUID(int=uuid_rng.getrandbits(128), version=4)),
+        "order_id": str(uuid.UUID(int=uuid_rng.getrandbits(128), version=4)),
         "order_date": sale_date.isoformat(),
         "customer_id": customer_ids[rng.randrange(len(customer_ids))],
         "product": product,
@@ -118,8 +118,15 @@ def rows_to_csv(rows: list[dict[str, object]]) -> str:
 
 
 def object_key(seed: int, now: datetime | None = None) -> str:
-    stamp = (now or datetime.now(UTC)).strftime("%Y%m%d%H%M%S")
-    return f"sales_seed{seed}_{stamp}.csv"
+    """Unique raw/ key: sales_seed<seed>_<UTC time to the microsecond>_<8 hex>.csv.
+
+    The timestamp keeps keys in upload order when sorted; the random
+    suffix makes two uploads in the same microsecond (or from two
+    machines) distinct. The pipeline treats a key it has already loaded
+    as done, so a key collision would silently skip the second file.
+    """
+    stamp = (now or datetime.now(UTC)).strftime("%Y%m%dT%H%M%S%f")
+    return f"sales_seed{seed}_{stamp}_{uuid.uuid4().hex[:8]}.csv"
 
 
 def upload_csv(text: str, key: str) -> str:

@@ -1,4 +1,7 @@
-from data_generator.generate_sales import COLUMNS, generate_rows, rows_to_csv
+import re
+from datetime import UTC, datetime
+
+from data_generator.generate_sales import COLUMNS, generate_rows, object_key, rows_to_csv
 
 
 def test_same_seed_gives_same_rows():
@@ -36,3 +39,15 @@ def test_csv_round_trips_through_header():
     text = rows_to_csv(generate_rows(rows=5, seed=1, bad_rate=0.0))
     assert text.splitlines()[0] == ",".join(COLUMNS)
     assert len(text.splitlines()) == 6
+
+
+def test_object_key_format():
+    key = object_key(45, datetime(2026, 12, 13, 9, 5, 7, 123456, tzinfo=UTC))
+    assert re.fullmatch(r"sales_seed45_20261213T090507123456_[0-9a-f]{8}\.csv", key)
+
+
+def test_object_keys_are_unique_within_the_same_instant():
+    # Same seed, same timestamp: the random suffix must still separate them,
+    # or the pipeline would treat the second upload as already loaded.
+    now = datetime(2026, 12, 13, tzinfo=UTC)
+    assert len({object_key(7, now) for _ in range(50)}) == 50

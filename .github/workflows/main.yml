@@ -2,18 +2,21 @@
 #
 # The lab asks for build+lint of "each service image". Only the Airflow
 # image is ours to build; postgres/minio/metabase are pulled images, so
-# the build job pulls every service (proving each image resolves) and
-# validates the whole compose file, then builds the Airflow image.
+# the lint job lints our Dockerfile (hadolint) and shell script
+# (shellcheck), and the build job pulls every service (proving each image
+# resolves) and validates the whole compose file, then builds the
+# Airflow image.
 # The deploy job is gated by `needs:` on lint+test+build+secrets and also runs
 # from v* release tags. The VERSION file (or tag, on a tag run) only
 # resolves and reports the deploy version -- the stack always deploys
 # the checked-out commit; rolling back means re-running at an old tag.
 #
 # CD: the lab names no host, so the GitHub-hosted runner is the test
-# environment. The deploy job brings the full stack up there, runs the
-# data flow end to end, then tears it down. Swapping in a real host later
-# means replacing that job's steps with an SSH deploy -- see
-# study/content/09-cicd-github-actions.md.
+# environment, recorded as the GitHub environment `test` (deployment
+# history under the repo's Environments tab). The deploy job brings the
+# full stack up there, runs the data flow end to end, then tears it down.
+# Swapping in a real host later means replacing that job's bring-up steps
+# with an SSH deploy; the assertions stay the same.
 name: main
 
 on:
@@ -26,6 +29,10 @@ on:
 concurrency:
   group: main-${{ github.ref }}
   cancel-in-progress: true
+
+# Least privilege: jobs only read the repository unless they say otherwise.
+permissions:
+  contents: read
 
 jobs:
   # Lint and test are separate jobs so a red check says which one failed.
@@ -41,6 +48,11 @@ jobs:
       # Airflow just to lint. Keep this pin in step with requirements-dev.txt.
       - run: pip install "ruff==0.17.0"
       - run: ruff check dags include data_generator scripts tests metabase
+      # Lint the one image we build, and the Postgres init script.
+      - name: Lint Dockerfile (hadolint)
+        run: docker run --rm -i hadolint/hadolint:v2.12.0 < Dockerfile
+      - name: Lint shell scripts (shellcheck)
+        run: docker run --rm -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:v0.10.0 config/postgres/*.sh
 
   test:
     runs-on: ubuntu-latest
@@ -51,8 +63,15 @@ jobs:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements-dev.txt
-      - run: pip install -r requirements-dev.txt
-      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py tests/test_init_minio.py tests/test_dag.py -q --junitxml=test-results.xml
+      # Same constraints file as the Dockerfile, so CI tests the exact
+      # dependency versions the Airflow image runs (pip fails on any pin
+      # that disagrees with Airflow's tested set).
+      - run: >-
+          pip install -r requirements-dev.txt
+          --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.0/constraints-3.13.txt"
+      # The whole suite: the integration tests skip themselves unless
+      # RUN_INTEGRATION=1 (the deploy job runs them against the live stack).
+      - run: python -m pytest tests -q --junitxml=test-results.xml
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
@@ -78,6 +97,9 @@ jobs:
   # credential blocks deployment. fetch-depth 0 scans the full history.
   secrets:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write   # gitleaks-action comments on a PR when it finds a leak
     steps:
       - uses: actions/checkout@v5
         with:
@@ -92,6 +114,9 @@ jobs:
     if: github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # The designated test environment (auto-created on first run). Secrets
+    # or protection rules added to it later apply to this job only.
+    environment: test
     steps:
       - uses: actions/checkout@v5
       - name: Resolve deploy version
@@ -114,15 +139,21 @@ jobs:
           AIRFLOW_SECRET_KEY: ${{ secrets.AIRFLOW_SECRET_KEY }}
           _AIRFLOW_WWW_USER_PASSWORD: ${{ secrets._AIRFLOW_WWW_USER_PASSWORD }}
           METABASE_ADMIN_PASSWORD: ${{ secrets.METABASE_ADMIN_PASSWORD }}
+          METABASE_DB_PASSWORD: ${{ secrets.METABASE_DB_PASSWORD }}
+          METABASE_APP_DB_PASSWORD: ${{ secrets.METABASE_APP_DB_PASSWORD }}
+        # The two Metabase role passwords are optional: without them the
+        # .env.example placeholders are used (neither role can touch
+        # Airflow's data, and the runner is torn down after the job).
         run: |
-          missing=""
-          for k in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD AIRFLOW_SECRET_KEY _AIRFLOW_WWW_USER_PASSWORD METABASE_ADMIN_PASSWORD; do
-            if [ -z "${!k}" ]; then echo "missing required secret: $k"; missing=1; fi
+          required="POSTGRES_PASSWORD MINIO_ROOT_PASSWORD AIRFLOW_SECRET_KEY _AIRFLOW_WWW_USER_PASSWORD METABASE_ADMIN_PASSWORD"
+          missing=0
+          for k in $required; do
+            [ -n "${!k}" ] || { echo "missing required secret: $k"; missing=1; }
           done
-          [ -n "$missing" ] && exit 1
-          for k in POSTGRES_PASSWORD MINIO_ROOT_PASSWORD AIRFLOW_SECRET_KEY _AIRFLOW_WWW_USER_PASSWORD METABASE_ADMIN_PASSWORD; do
-            grep -v "^${k}=" .env > .env.tmp || true
-            mv .env.tmp .env
+          [ "$missing" = 0 ] || exit 1
+          for k in $required METABASE_DB_PASSWORD METABASE_APP_DB_PASSWORD; do
+            [ -n "${!k}" ] || continue
+            sed -i "/^${k}=/d" .env
             echo "${k}=${!k}" >> .env
           done
           echo "deploy secrets injected (values masked)"
@@ -204,10 +235,20 @@ jobs:
           assert any(k.startswith('sales_seed45_') for k in processed), 'seed45 file not archived'
           assert not any(k.startswith('sales_seed45_') for k in raw), 'seed45 file left in raw/'
           print('seed45 object detected, loaded and archived via scheduler')"
-      - name: Provision Metabase and verify a card query end to end
-        run: docker compose exec -T -e METABASE_URL=http://metabase:3000 airflow-scheduler python -m metabase.setup_metabase
-      - name: Assert Metabase API check
-        run: curl -fs http://localhost:3000/api/health
+      - name: Provision Metabase and prove the data reached the dashboard
+        # setup_metabase runs every card's SQL through Metabase's API and,
+        # with --require-data, fails unless total revenue is positive. The
+        # value Metabase returns must equal PostgreSQL's own total: the last
+        # link of MinIO -> Airflow -> PostgreSQL -> Metabase.
+        run: |
+          out=$(docker compose exec -T -e METABASE_URL=http://metabase:3000 airflow-scheduler \
+            python -m metabase.setup_metabase --require-data) || { echo "$out"; exit 1; }
+          echo "$out"
+          mb=$(echo "$out" | sed -n 's/^metabase_first_card_value=//p')
+          pg=$(docker compose exec -T postgres psql -U airflow -d airflow -tAc \
+            "SELECT total_revenue FROM analytics.vw_avg_order_value")
+          echo "metabase total_revenue=$mb postgres total_revenue=$pg"
+          python3 -c "import sys; mb, pg = float(sys.argv[1]), float(sys.argv[2]); assert pg > 0 and abs(mb - pg) < 0.01, (mb, pg)" "$mb" "$pg"
       - name: Tear down
         if: always()
         run: |

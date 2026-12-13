@@ -11,3 +11,4 @@ SQLAlchemy==2.0.55
 psycopg2-binary==2.9.13
 python-dotenv==1.2.4
 boto3==1.43.117
+sqlparse==0.6.1
