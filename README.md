@@ -33,6 +33,7 @@ Where each part of the lab brief is implemented, and how to check it.
 | DAG detects new files in MinIO | `detect_new_files` (raw/ listing minus `etl_run_log`) | CI "Scheduler detects a newly uploaded object" |
 | Cleaning and transformation | `include/transform.py` | `tests/test_transform.py` |
 | Load into PostgreSQL | `clean_and_load`, `include/sql/create_analytics_postgres.sql` | CI row-count assertions + integration suite |
+| Failure alerts (Gmail, optional) | `SmtpNotifier` `on_failure_callback` in `dags/mini_data_platform.py`; `AIRFLOW_CONN_SMTP_GMAIL` in compose | `tests/test_dag.py` alert tests (attached when `ALERT_EMAIL` set, absent otherwise) |
 | Metabase connected to PostgreSQL | `metabase/setup_metabase.py` (read-only role) | CI provisioning step |
 | Dashboard with KPIs and trends | `metabase/queries.sql` (6 cards) | every card's query is run through the Metabase API in CI |
 | CI: build and lint images | `lint` (ruff, hadolint, shellcheck) + `build` jobs | every push and PR |
