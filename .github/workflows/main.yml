@@ -4,7 +4,7 @@
 # image is ours to build; postgres/minio/metabase are pulled images, so
 # the build job pulls every service (proving each image resolves) and
 # validates the whole compose file, then builds the Airflow image.
-# The deploy job is gated by `needs:` on lint+test+build and also runs
+# The deploy job is gated by `needs:` on lint+test+build+secrets and also runs
 # from v* release tags. The VERSION file (or tag, on a tag run) only
 # resolves and reports the deploy version -- the stack always deploys
 # the checked-out commit; rolling back means re-running at an old tag.
@@ -73,8 +73,22 @@ jobs:
       - run: docker compose pull postgres minio metabase
       - run: docker compose build airflow-apiserver
 
+  # Secrets scan: default gitleaks rules (see .gitleaks.toml). Runs in
+  # parallel like lint/test; deploy is gated on it below, so a committed
+  # credential blocks deployment. fetch-depth 0 scans the full history.
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
   deploy-and-validate:
-    needs: [lint, test, build]
+    needs: [lint, test, build, secrets]
     if: github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30

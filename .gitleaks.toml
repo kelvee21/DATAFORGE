@@ -1,0 +1,10 @@
+# Gitleaks config for the CI secrets job.
+# Default rule set only -- deliberately no allowlist. The first audit
+# (all history, no leaks found) and a controlled test (invented strong
+# token flagged, .env.example placeholders clean) showed the documented
+# dummy passwords stay below the default entropy rules. If a placeholder
+# ever trips a rule, fix the placeholder; do not allowlist it here.
+title = "Mini Data Platform gitleaks config"
+
+[extend]
+useDefault = true
