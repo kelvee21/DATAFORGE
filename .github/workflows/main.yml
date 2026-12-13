@@ -1,9 +1,13 @@
 # Mini Data Platform CI/CD.
 #
 # The lab asks for build+lint of "each service image". Only the Airflow
-# image is ours to build; postgres/minio/metabase are pulled from Docker
-# Hub, so the build job pulls every service (proving each image resolves)
-# and validates the whole compose file, then builds the Airflow image.
+# image is ours to build; postgres/minio/metabase are pulled images, so
+# the build job pulls every service (proving each image resolves) and
+# validates the whole compose file, then builds the Airflow image.
+# The deploy job is gated by `needs:` on lint+test+build and also runs
+# from v* release tags. The VERSION file (or tag, on a tag run) only
+# resolves and reports the deploy version -- the stack always deploys
+# the checked-out commit; rolling back means re-running at an old tag.
 #
 # CD: the lab names no host, so the GitHub-hosted runner is the test
 # environment. The deploy job brings the full stack up there, runs the
@@ -12,37 +16,75 @@
 # study/content/09-cicd-github-actions.md.
 name: main
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+# A quick second push supersedes the older in-progress run for this ref.
+concurrency:
+  group: main-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  lint-and-test:
+  # Lint and test are separate jobs so a red check says which one failed.
+  # They start in parallel (no `needs:` between them).
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # Only ruff is installed here -- the full requirements would drag in
+      # Airflow just to lint. Keep this pin in step with requirements-dev.txt.
+      - run: pip install "ruff==0.17.0"
+      - run: ruff check dags include data_generator scripts tests
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: requirements-dev.txt
       - run: pip install -r requirements-dev.txt
-      - run: ruff check dags include data_generator scripts tests
-      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py -q
+      - run: python -m pytest tests/test_transform.py tests/test_data_generator.py tests/test_setup_metabase.py tests/test_init_minio.py tests/test_dag.py -q --junitxml=test-results.xml
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: test-results.xml
+          if-no-files-found: ignore
 
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - run: cp .env.example .env
       - run: docker compose config -q
       - run: docker compose pull
       - run: docker compose build airflow-apiserver
 
   deploy-and-validate:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test, build]
+    if: github.ref_type == 'tag' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Resolve deploy version
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "Version: ${{ github.ref_name }}"
+          else
+            echo "Version: v$(cat VERSION)"
+          fi
+          echo "Commit: ${GITHUB_SHA}"
       - run: cp .env.example .env
       - run: docker compose up -d --build
       - name: Wait for Metabase API
@@ -78,6 +120,19 @@ jobs:
             "SELECT COUNT(*) FROM analytics.fact_sales")
           echo "loaded_rows=$loaded fact_rows=$facts"
           test "$loaded" -gt 0 && test "$loaded" = "$facts"
+      - name: Run the pipeline integration test in the scheduler container
+        # Pause first so the 10-minute schedule cannot race DagBag.test();
+        # pytest is a dev dependency, so it is installed in the container.
+        run: |
+          docker compose exec -T airflow-scheduler airflow dags pause mini_data_platform
+          sleep 5
+          docker compose exec -T --user airflow airflow-scheduler python -m pip install -q pytest==8.4.2
+          docker compose exec -T airflow-scheduler bash -c "cd /opt/airflow && RUN_INTEGRATION=1 python -m pytest tests/test_pipeline_integration.py -q"
+      - name: Unpause the DAG
+        if: always()
+        run: docker compose exec -T airflow-scheduler airflow dags unpause mini_data_platform || true
+      - name: Provision Metabase and verify a card query end to end
+        run: docker compose exec -T -e METABASE_URL=http://metabase:3000 airflow-scheduler python -m metabase.setup_metabase
       - name: Assert Metabase API check
         run: curl -fs http://localhost:3000/api/health
       - name: Tear down
