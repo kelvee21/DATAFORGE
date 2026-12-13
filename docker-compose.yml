@@ -31,6 +31,11 @@ x-airflow-common: &airflow-common
     AIRFLOW_CONN_POSTGRES_ANALYTICS: 'postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}'
     # Inside compose the service name resolves; on the host include/config.py defaults to localhost.
     MINIO_ENDPOINT: 'http://minio:9000'
+    # Host-uid containers (AIRFLOW_UID) have no passwd entry in the image;
+    # the Airflow CLI metrics wrapper calls getpass.getuser(), which fails
+    # for unknown uids. USER/LOGNAME short-circuit getpass before pwd lookup.
+    USER: airflow
+    LOGNAME: airflow
   volumes:
     - ${AIRFLOW_PROJ_DIR:-.}/dags:/opt/airflow/dags
     - ${AIRFLOW_PROJ_DIR:-.}/include:/opt/airflow/include
