@@ -1,0 +1,20 @@
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+# Declared on purpose (lecture Part 0): lint results must not drift when
+# a newer Ruff changes its default rule set. Keep in step with the
+# ruff==0.17.0 pin in requirements-dev.txt and the lint job.
+select = ["E4", "E7", "E9", "F", "I", "RUF100"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test modules import after pytest.importorskip(...) by design.
+"tests/*.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+markers = [
+    "integration: slower end-to-end test that does real MinIO/Postgres I/O (also gated by RUN_INTEGRATION=1)",
+]
