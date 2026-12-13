@@ -1,0 +1,19 @@
+%% System context: delivery chain and the platform as one box; details are in the plane diagrams.
+flowchart TB
+    DEV["Developer"]:::ext
+    GH["GitHub repository<br/>kelvee21/DATAFORGE"]:::ext
+    GHA["GitHub Actions<br/>delivery plane"]:::ext
+    ENV["Test environment<br/>GitHub-hosted runner"]:::ext
+
+    PLAT["Mini Data Platform<br/>single Docker Compose stack<br/>PostgreSQL · MinIO · Airflow · Metabase"]:::platform
+
+    USER["Analyst / reviewer"]:::ext
+
+    DEV -->|"push / pull request / tag"| GH
+    GH --> GHA
+    GHA -->|"deploy + validate"| ENV
+    ENV -->|"docker compose up"| PLAT
+    USER -->|"browser: dashboard + KPIs"| PLAT
+
+    classDef ext fill:#F3F4F6,stroke:#6B7280,stroke-width:1.2px,color:#111827,stroke-dasharray:4 3;
+    classDef platform fill:#EAF2FB,stroke:#2F6DB3,stroke-width:2px,color:#12263A;

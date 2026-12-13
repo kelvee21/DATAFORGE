@@ -1,0 +1,27 @@
+%% Data plane: DAG state machine, including the reject gate and retry path.
+flowchart TD
+    TRIG(["Schedule: every 10 minutes<br/>or manual trigger"]):::ext
+    A["ensure_analytics_schema<br/>create schema, tables, views"]:::svc
+    B["detect_new_files<br/>raw/ keys not in etl_run_log"]:::svc
+    C{"new files?"}:::dec
+    D["clean_and_load<br/>per file: download, clean, load"]:::svc
+    E{"reject ratio &le; 5%<br/>and columns valid?"}:::dec
+    F["roll back that file<br/>leave it in raw/"]:::alert
+    G["raise after all files attempted<br/>→ task retry (2×, 2 min backoff)"]:::alert
+    H["commit facts + run-log row<br/>ON CONFLICT DO NOTHING"]:::ok
+    I["archive_files<br/>raw/ → processed/ (ETag checked)"]:::svc
+    J(["run success"]):::ok
+    K["on_failure_callback<br/>Gmail alert after last retry"]:::alert
+
+    TRIG --> A --> B --> C
+    C -->|"no"| I
+    C -->|"yes"| D --> E
+    E -->|"yes"| H --> I --> J
+    E -->|"no"| F --> G -.-> K
+    G -.->|"retry skips files already committed"| D
+
+    classDef ext fill:#F3F4F6,stroke:#6B7280,color:#111827,stroke-dasharray:4 3;
+    classDef svc fill:#EAF2FB,stroke:#2F6DB3,stroke-width:1.5px,color:#12263A;
+    classDef dec fill:#FFF8E1,stroke:#B7791F,stroke-width:1.5px,color:#3D2C00;
+    classDef ok fill:#E8F5E9,stroke:#2E7D32,stroke-width:1.5px,color:#102A12;
+    classDef alert fill:#FDECEC,stroke:#C62828,stroke-width:1.5px,color:#3A0A0A;

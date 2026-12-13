@@ -1,0 +1,43 @@
+%% Data plane: runtime components and the path of one file (top to bottom).
+flowchart TB
+    subgraph ING["Ingestion"]
+        GEN["data_generator.generate_sales<br/>seeded sales CSV<br/>(--rows · --seed · --bad-rate)"]:::svc
+    end
+
+    subgraph OBJ["MinIO object storage · S3 API :9000"]
+        RAW[("raw/<br/>landing zone")]:::store
+        PROC[("processed/<br/>archive")]:::store
+    end
+
+    subgraph AIR["Apache Airflow 3.4.0 · UI :8080"]
+        SCHED["scheduler<br/>cron */10 * * * *<br/>max_active_runs = 1"]:::svc
+        DAG["DAG mini_data_platform<br/>detect → clean → load → archive"]:::svc
+        SCHED -->|"trigger"| DAG
+    end
+
+    subgraph WH["PostgreSQL 16 · :5432"]
+        ANA[("database airflow / schema analytics<br/>fact_sales · etl_run_log<br/>5 KPI views")]:::store
+        META[("database airflow / public<br/>Airflow metadata")]:::store
+        APPDB[("database metabase<br/>Metabase users, cards, dashboards")]:::store
+    end
+
+    MB["Metabase v0.65.9 · :3000<br/>dashboard: 6 cards"]:::bi
+    MAIL["Gmail SMTP<br/>failure alert"]:::alert
+
+    GEN -->|"1 · PUT sales_seed*.csv"| RAW
+    RAW -->|"2 · list keys minus etl_run_log<br/>get object + pandas clean<br/>reject bad rows, 5% gate"| DAG
+    DAG -->|"3 · one transaction per file<br/>facts + run-log row"| ANA
+    DAG -->|"4 · copy then delete committed files"| PROC
+    DAG -->|"read/write task + run state"| META
+    ANA -->|"5 · read-only role metabase_ro"| MB
+    APPDB -->|"application data"| MB
+    DAG -.->|"6 · after retries exhausted"| MAIL
+
+    classDef svc fill:#EAF2FB,stroke:#2F6DB3,stroke-width:1.5px,color:#12263A;
+    classDef store fill:#FFF4E5,stroke:#B26A00,stroke-width:1.5px,color:#3A2A00;
+    classDef bi fill:#E8F5E9,stroke:#2E7D32,stroke-width:1.5px,color:#102A12;
+    classDef alert fill:#FDECEC,stroke:#C62828,stroke-width:1.5px,color:#3A0A0A;
+    style ING fill:#F8FAFC,stroke:#CBD5E1,color:#1F3A5F;
+    style OBJ fill:#FFFBF3,stroke:#E0C08A,color:#5A3D00;
+    style AIR fill:#F5F9FF,stroke:#9DB7D5,color:#1F3A5F;
+    style WH fill:#FFFBF3,stroke:#E0C08A,color:#5A3D00;

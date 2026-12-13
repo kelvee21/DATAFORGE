@@ -1,0 +1,45 @@
+%% Delivery plane: GitHub Actions from commit to validated test environment.
+%% Rendered with flowchart.wrappingWidth=520 so the deploy steps stay on one line.
+flowchart TB
+    DEV["Developer<br/>git push · pull request · tag v*"]:::ext
+    GH["GitHub repository<br/>kelvee21/DATAFORGE"]:::ext
+    WF{{".github/workflows/main.yml<br/>concurrency: one run per ref"}}:::wf
+
+    subgraph CI["CI — parallel on every push and pull request"]
+        L["lint<br/>ruff · hadolint · shellcheck"]:::job
+        T["test<br/>pytest suite + JUnit artifact"]:::job
+        B["build<br/>compose config · pull 3 images<br/>build Airflow image"]:::job
+        S["secrets<br/>gitleaks over full history"]:::job
+    end
+
+    GATE{"all four jobs green?<br/>and ref is main or v* tag?"}:::dec
+    STOP["stop — no deployment"]:::alert
+    DEP["deploy-and-validate<br/>environment: test · timeout 30 min"]:::deploy
+
+    subgraph ENV["Test environment — GitHub-hosted runner"]
+        P["1  inject GitHub Secrets into .env<br/>2  docker compose up -d --build<br/>3  wait for Metabase API health<br/>4  seed 43 → trigger DAG<br/>5  pause DAG · run 5 integration tests<br/>6  seed 45 → scheduler detects, loads, archives<br/>7  provision Metabase · compare revenue<br/>8  teardown — compose down -v (always)"]:::step
+    end
+
+    SECRETS[("GitHub Secrets<br/>5 required · 2 optional")]:::sec
+
+    DEV --> GH --> WF
+    WF --> L & T & B & S
+    L --> GATE
+    T --> GATE
+    B --> GATE
+    S --> GATE
+    GATE -->|"no"| STOP
+    GATE -->|"yes"| DEP
+    DEP --> P
+    SECRETS -.->|"masked env vars"| P
+
+    classDef ext fill:#F3F4F6,stroke:#6B7280,color:#111827,stroke-dasharray:4 3;
+    classDef wf fill:#EEF2FF,stroke:#4F46E5,stroke-width:1.5px,color:#1E1B4B;
+    classDef job fill:#EAF2FB,stroke:#2F6DB3,stroke-width:1.5px,color:#12263A;
+    classDef dec fill:#FFF8E1,stroke:#B7791F,stroke-width:1.5px,color:#3D2C00;
+    classDef deploy fill:#E8F5E9,stroke:#2E7D32,stroke-width:1.5px,color:#102A12;
+    classDef step fill:#F8FAFC,stroke:#94A3B8,color:#0F172A,text-align:left;
+    classDef alert fill:#FDECEC,stroke:#C62828,stroke-width:1.5px,color:#3A0A0A;
+    classDef sec fill:#FCE7F3,stroke:#BE185D,stroke-width:1.5px,color:#500724;
+    style CI fill:#F8FAFC,stroke:#CBD5E1,color:#1F3A5F;
+    style ENV fill:#F0FDF4,stroke:#86EFAC,color:#14532D;
