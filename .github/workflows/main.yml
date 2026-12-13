@@ -105,6 +105,8 @@ jobs:
       - run: cp .env.example .env
       # Real credentials come from GitHub Secrets (encrypted, masked in
       # logs), never from the repo; .env.example holds local-dev placeholders.
+      # POSTGRES_PASSWORD must stay URL-safe (no @ % : /): compose
+      # interpolates it into postgresql:// connection URLs.
       - name: Inject deploy secrets from GitHub Secrets
         env:
           POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
