@@ -23,7 +23,7 @@ def dag():
 
 def test_dag_has_expected_tasks(dag):
     assert set(dag.task_ids) == {
-        "ensure_analytics_schema",
+        "ensure_analytics",
         "detect_new_files",
         "clean_and_load",
         "archive_files",
