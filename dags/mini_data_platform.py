@@ -284,7 +284,7 @@ def mini_data_platform():
             )
             client.delete_object(Bucket=MINIO_BUCKET_RAW, Key=key)
             archived += 1
-            log.info("Archived s3://%s/%s -> s3://%s/", MINIO_BUCKET_RAW, key, MINIO_BUCKET_PROCESSED)
+            log.info("Archived CSV files into s3://%s/%s -> s3://%s/", MINIO_BUCKET_RAW, key, MINIO_BUCKET_PROCESSED)
         log.info("Archived %s file(s)", archived)
 
     # Run order, top to bottom. Only detect -> clean_and_load passes a
